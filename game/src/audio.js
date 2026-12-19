@@ -1,5 +1,9 @@
-// Procedural WebAudio: a puttering Kestrel engine, wind, and chimes.
-// Everything is synthesised on first user gesture; no audio assets.
+// Sound for Golden Canyon Run, all synthesised with WebAudio: a puttering
+// piston engine (detuned saws through a lowpass, an 11 Hz putter LFO and
+// bandpass wind noise) whose pitch and gain follow throttle and speed,
+// plus chimes, buzzes and fanfares for the game events. The context is
+// created lazily on the first user gesture, as browsers require.
+
 export class SoundBank {
   constructor() {
     this.ctx = null;
@@ -12,9 +16,9 @@ export class SoundBank {
       if (this.ctx.state === 'suspended') this.ctx.resume();
       return true;
     }
-    const AC = window.AudioContext || window.webkitAudioContext;
-    if (!AC) return false;
-    this.ctx = new AC();
+    const AudioCtor = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtor) return false;
+    this.ctx = new AudioCtor();
     this.master = this.ctx.createGain();
     this.master.gain.value = this.muted ? 0 : 0.9;
     this.master.connect(this.ctx.destination);
@@ -22,128 +26,151 @@ export class SoundBank {
     return true;
   }
 
-  toggleMute() {
-    this.muted = !this.muted;
-    if (this.master) this.master.gain.value = this.muted ? 0 : 0.9;
-    return this.muted;
+  setMuted(muted) {
+    this.muted = muted;
+    if (this.master) this.master.gain.value = muted ? 0 : 0.9;
   }
 
   startEngine() {
     const ctx = this.ctx;
     const filter = ctx.createBiquadFilter();
-    filter.type = 'lowpass'; filter.frequency.value = 420; filter.Q.value = 2;
-    const gain = ctx.createGain(); gain.gain.value = 0;
-    filter.connect(gain); gain.connect(this.master);
-    const oscs = [];
-    for (const [type, detune, level] of [['sawtooth', -7, 0.5], ['sawtooth', 6, 0.5], ['square', 0, 0.22]]) {
-      const osc = ctx.createOscillator();
-      osc.type = type; osc.frequency.value = 62; osc.detune.value = detune;
-      const og = ctx.createGain(); og.gain.value = level;
-      osc.connect(og); og.connect(filter); osc.start();
-      oscs.push(osc);
-    }
-    // 11 Hz putter: an LFO chopping the engine gain like a flat-four at idle.
-    const lfo = ctx.createOscillator(); lfo.frequency.value = 11;
-    const lfoGain = ctx.createGain(); lfoGain.gain.value = 0.012;
-    lfo.connect(lfoGain); lfoGain.connect(gain.gain); lfo.start();
-    // Wind: looped noise through a bandpass that opens with airspeed.
-    const noise = this.noiseSource();
+    filter.type = 'lowpass';
+    filter.frequency.value = 420;
+    const gain = ctx.createGain();
+    gain.gain.value = 0;
+    filter.connect(gain).connect(this.master);
+
+    const oscA = ctx.createOscillator();
+    oscA.type = 'sawtooth';
+    oscA.frequency.value = 72;
+    const oscB = ctx.createOscillator();
+    oscB.type = 'sawtooth';
+    oscB.frequency.value = 74.5;
+    const oscC = ctx.createOscillator();
+    oscC.type = 'square';
+    oscC.frequency.value = 36;
+    const subGain = ctx.createGain();
+    subGain.gain.value = 0.5;
+    oscA.connect(filter);
+    oscB.connect(filter);
+    oscC.connect(subGain).connect(filter);
+
+    // The putter: an 11 Hz LFO chopping the engine gain.
+    const lfo = ctx.createOscillator();
+    lfo.frequency.value = 11;
+    const lfoGain = ctx.createGain();
+    lfoGain.gain.value = 0.012;
+    lfo.connect(lfoGain).connect(gain.gain);
+
+    // Wind: looping noise through a bandpass that opens with speed.
+    const noise = ctx.createBufferSource();
+    noise.buffer = this.noiseBuffer(2);
+    noise.loop = true;
     const windFilter = ctx.createBiquadFilter();
-    windFilter.type = 'bandpass'; windFilter.frequency.value = 700; windFilter.Q.value = 0.6;
-    const windGain = ctx.createGain(); windGain.gain.value = 0;
-    noise.connect(windFilter); windFilter.connect(windGain); windGain.connect(this.master);
-    noise.start();
-    this.engine = { oscs, filter, gain, windFilter, windGain };
+    windFilter.type = 'bandpass';
+    windFilter.frequency.value = 700;
+    windFilter.Q.value = 0.6;
+    const windGain = ctx.createGain();
+    windGain.gain.value = 0;
+    noise.connect(windFilter).connect(windGain).connect(this.master);
+
+    oscA.start(); oscB.start(); oscC.start(); lfo.start(); noise.start();
+    this.engine = { oscA, oscB, oscC, filter, gain, windFilter, windGain };
   }
 
-  noiseSource() {
+  noiseBuffer(seconds) {
     const ctx = this.ctx;
-    const buffer = ctx.createBuffer(1, ctx.sampleRate * 2, ctx.sampleRate);
+    const buffer = ctx.createBuffer(1, ctx.sampleRate * seconds, ctx.sampleRate);
     const data = buffer.getChannelData(0);
     for (let i = 0; i < data.length; i++) data[i] = Math.random() * 2 - 1;
-    const src = ctx.createBufferSource();
-    src.buffer = buffer; src.loop = true;
-    return src;
+    return buffer;
   }
 
-  // Called every frame while flying; silent on title/end screens.
-  updateEngine(game) {
+  // Called every frame while flying; silent on the title screen.
+  updateEngine(throttle, speed, flying) {
     if (!this.engine) return;
     const t = this.ctx.currentTime;
-    const flying = game.phase === 'flying' || game.phase === 'paused';
-    const rpm = 52 + game.throttle * 74 + game.speed * 0.35;
-    for (const osc of this.engine.oscs) osc.frequency.setTargetAtTime(rpm, t, 0.08);
-    this.engine.filter.frequency.setTargetAtTime(320 + game.throttle * 700, t, 0.1);
-    this.engine.gain.gain.setTargetAtTime(flying ? 0.028 + game.throttle * 0.05 : 0, t, 0.15);
-    this.engine.windFilter.frequency.setTargetAtTime(420 + game.speed * 16, t, 0.2);
-    this.engine.windGain.gain.setTargetAtTime(
-      flying ? Math.min(0.05, game.speed * 0.0007) : 0, t, 0.2);
+    const base = 58 + throttle * 74 + speed * 0.35;
+    this.engine.oscA.frequency.setTargetAtTime(base, t, 0.08);
+    this.engine.oscB.frequency.setTargetAtTime(base * 1.035, t, 0.08);
+    this.engine.oscC.frequency.setTargetAtTime(base / 2, t, 0.08);
+    this.engine.filter.frequency.setTargetAtTime(320 + throttle * 900, t, 0.1);
+    this.engine.gain.gain.setTargetAtTime(flying ? 0.035 + throttle * 0.05 : 0, t, 0.15);
+    this.engine.windGain.gain.setTargetAtTime(flying ? Math.min(0.05, speed * 0.0007) : 0, t, 0.2);
+    this.engine.windFilter.frequency.setTargetAtTime(500 + speed * 14, t, 0.2);
   }
 
-  tone(freq, { at = 0, dur = 0.25, type = 'sine', level = 0.16, slide = 0 } = {}) {
+  tone(freq, { at = 0, dur = 0.18, type = 'sine', gain = 0.16, slideTo = null } = {}) {
     if (!this.ctx) return;
-    const t0 = this.ctx.currentTime + at;
-    const osc = this.ctx.createOscillator();
-    const gain = this.ctx.createGain();
-    osc.type = type; osc.frequency.setValueAtTime(freq, t0);
-    if (slide) osc.frequency.exponentialRampToValueAtTime(Math.max(30, freq + slide), t0 + dur);
-    gain.gain.setValueAtTime(0, t0);
-    gain.gain.linearRampToValueAtTime(level, t0 + 0.015);
-    gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
-    osc.connect(gain); gain.connect(this.master);
-    osc.start(t0); osc.stop(t0 + dur + 0.05);
+    const ctx = this.ctx;
+    const start = ctx.currentTime + at;
+    const osc = ctx.createOscillator();
+    osc.type = type;
+    osc.frequency.setValueAtTime(freq, start);
+    if (slideTo) osc.frequency.exponentialRampToValueAtTime(Math.max(20, slideTo), start + dur);
+    const env = ctx.createGain();
+    env.gain.setValueAtTime(0, start);
+    env.gain.linearRampToValueAtTime(gain, start + 0.015);
+    env.gain.exponentialRampToValueAtTime(0.0001, start + dur);
+    osc.connect(env).connect(this.master);
+    osc.start(start);
+    osc.stop(start + dur + 0.05);
   }
 
-  noiseBurst({ at = 0, dur = 0.4, level = 0.2, freq = 900 } = {}) {
+  noiseBurst({ at = 0, dur = 0.4, gain = 0.2, freq = 900 } = {}) {
     if (!this.ctx) return;
-    const t0 = this.ctx.currentTime + at;
-    const src = this.noiseSource();
-    const filter = this.ctx.createBiquadFilter();
-    filter.type = 'lowpass'; filter.frequency.value = freq;
-    const gain = this.ctx.createGain();
-    gain.gain.setValueAtTime(level, t0);
-    gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
-    src.connect(filter); filter.connect(gain); gain.connect(this.master);
-    src.start(t0); src.stop(t0 + dur + 0.05);
+    const ctx = this.ctx;
+    const start = ctx.currentTime + at;
+    const source = ctx.createBufferSource();
+    source.buffer = this.noiseBuffer(dur + 0.1);
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.setValueAtTime(freq, start);
+    filter.frequency.exponentialRampToValueAtTime(90, start + dur);
+    const env = ctx.createGain();
+    env.gain.setValueAtTime(gain, start);
+    env.gain.exponentialRampToValueAtTime(0.0001, start + dur);
+    source.connect(filter).connect(env).connect(this.master);
+    source.start(start);
+    source.stop(start + dur + 0.05);
   }
 
   play(event) {
     if (!this.ctx || this.muted) return;
     switch (event) {
       case 'takeoff':
-        this.tone(392, { dur: 0.22, type: 'triangle' });
-        this.tone(587, { at: 0.14, dur: 0.34, type: 'triangle' });
+        this.tone(392, { dur: 0.16, type: 'triangle' });
+        this.tone(587, { at: 0.14, dur: 0.24, type: 'triangle' });
         break;
       case 'ring':
-        this.tone(880, { dur: 0.3, level: 0.14 });
-        this.tone(1318, { at: 0.07, dur: 0.36, level: 0.12 });
+        this.tone(880, { dur: 0.22 });
+        this.tone(1318, { at: 0.09, dur: 0.3 });
         break;
       case 'ringPerfect':
-        [784, 988, 1175, 1568].forEach((f, i) =>
-          this.tone(f, { at: i * 0.07, dur: 0.34, level: 0.13 }));
+        [880, 1108, 1318, 1760].forEach((f, i) => this.tone(f, { at: i * 0.08, dur: 0.32 }));
         break;
       case 'miss':
-        this.tone(520, { dur: 0.34, type: 'triangle', slide: -240, level: 0.11 });
+        this.tone(330, { dur: 0.35, type: 'triangle', slideTo: 196 });
         break;
       case 'stall':
-        this.tone(196, { dur: 0.16, type: 'square', level: 0.07 });
-        this.tone(196, { at: 0.2, dur: 0.16, type: 'square', level: 0.07 });
+        this.tone(185, { dur: 0.16, type: 'square', gain: 0.07 });
+        this.tone(185, { at: 0.22, dur: 0.16, type: 'square', gain: 0.07 });
         break;
       case 'courseDone':
-        [659, 784, 988].forEach((f, i) =>
-          this.tone(f, { at: i * 0.1, dur: 0.4, type: 'triangle', level: 0.14 }));
+        [659, 880, 1046].forEach((f, i) => this.tone(f, { at: i * 0.11, dur: 0.34, type: 'triangle' }));
         break;
       case 'landed':
-        [523, 659, 784, 1047].forEach((f, i) =>
-          this.tone(f, { at: i * 0.11, dur: 0.5, type: 'triangle', level: 0.15 }));
-        this.noiseBurst({ dur: 0.5, level: 0.05, freq: 1400 });
+        [523, 659, 784, 1046].forEach((f, i) => this.tone(f, { at: i * 0.13, dur: 0.5, type: 'triangle' }));
+        this.noiseBurst({ dur: 0.5, gain: 0.06, freq: 1400 });
         break;
       case 'crash':
-        this.noiseBurst({ dur: 0.8, level: 0.3, freq: 500 });
-        this.tone(160, { dur: 0.8, type: 'sawtooth', slide: -110, level: 0.12 });
+        this.noiseBurst({ dur: 0.8, gain: 0.3, freq: 1100 });
+        this.tone(160, { dur: 0.7, type: 'sawtooth', gain: 0.12, slideTo: 40 });
         break;
       case 'click':
-        this.tone(740, { dur: 0.07, type: 'triangle', level: 0.08 });
+        this.tone(1046, { dur: 0.07, type: 'triangle', gain: 0.08 });
+        break;
+      default:
         break;
     }
   }

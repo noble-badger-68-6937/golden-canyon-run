@@ -1,72 +1,79 @@
 # Golden Canyon Run
 
-[![make.fun](https://img.shields.io/badge/make.fun-best--flight--game-ffb347)](https://make.fun)
-[![repo](https://img.shields.io/badge/github-golden--canyon--run-2e4a7a)](https://github.com/noble-badger-68-6937/golden-canyon-run)
-[![licence](https://img.shields.io/badge/licence-MIT-52e88a)](LICENSE)
-[![no assets](https://img.shields.io/badge/assets-none%20(procedural)-c62f3b)](#how-it-is-built)
+[![make.fun · best-flight-game-20261219-1200](https://make.fun/badge/best-flight-game-20261219-1200.svg)](https://make.fun/bounty/best-flight-game-20261219-1200?utm_source=github&utm_medium=readme&utm_campaign=best-flight-game-20261219-1200)
+[![rank](https://make.fun/badge/best-flight-game-20261219-1200/noble-badger-68-6937/golden-canyon-run/rank.svg)](https://make.fun/bounty/best-flight-game-20261219-1200/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=best-flight-game-20261219-1200)
+[![reward](https://make.fun/badge/best-flight-game-20261219-1200/noble-badger-68-6937/golden-canyon-run/reward.svg)](https://make.fun/bounty/best-flight-game-20261219-1200?utm_source=github&utm_medium=readme&utm_campaign=best-flight-game-20261219-1200)
 
-**Twelve rings · one sunset · one runway.**
-
+A sunset ring-course flight game, built for the
+[make.fun "Make the best flight game" bounty](https://make.fun/bounty/best-flight-game-20261219-1200).
 You fly the **Kestrel SK-7**, a cream-and-scarlet light aeroplane, down a
 terraced red-rock canyon at golden hour — sea and a whitewashed village to
-the west, pine woods on the valley floor — through twelve glowing rings in
-order, then land on **runway 36** (edge lights, PAPI, windsock, hangars,
+the west, pine woods on the valley floor — through **twelve glowing rings**
+in order, then land on **runway 36** (edge lights, PAPI, windsock, hangars,
 tower) before the four-minute light runs out.
 
-![Chase view over the canyon](screenshots/1-flight.jpg)
+![Banked over the canyon, chasing the gold ring](screenshots/1-flight.jpg)
 
 ## How to play
 
-- The **gold ring** is next; cyan rings are still to come, green ones are done.
-- Fly through a ring's centre for up to **1,000 points** (500 + accuracy bonus).
-- Miss and you may circle back — the ring stays lit until you thread it.
-- After ring twelve, bring her home: **slow, level, gentle** on runway 36.
-  A greased landing with time to spare is worth the most.
-- Mind the stall: below about 60 kt the nose drops and the warning flashes.
-- Chase view and cockpit view, both with lit gauges and a full HUD
-  (altitude, airspeed, heading tape, score, rings, clock).
+- Thread the **gold ring** — it is always the next one, with a light pillar
+  and a distance label. Cyan rings come later; green rings are done.
+- Each ring scores 500 plus up to 500 more for flying through its centre.
+- After ring twelve, bring her home: land on runway 36 **slow, level and
+  gentle** for the course bonus, a smoothness bonus and a bonus for every
+  second of light you have left.
+- Get too slow and she stalls — nose drops, warning sounds. The canyon
+  walls, the sea and a hard arrival all end the flight early.
+- Chase view and cockpit view, lit gauges (airspeed, altitude, heading,
+  vertical speed), a heading tape, and a synthesised piston engine.
 
 ## Controls
 
 | Keys | Action |
 | --- | --- |
-| `←` `→` / `A` `D` | roll |
-| `↑` `↓` / `W` `S` | pitch (climb / descend) |
-| `Shift` / `Ctrl` (or `=` / `-`) | throttle up / down |
-| `Space` (hold) | boost |
-| `Enter` | take off / fly again |
-| `C` | chase ⇄ cockpit camera |
-| `P` / `Esc` | pause |
-| `R` | restart |
-| `M` | mute |
-| Mouse | offset from centre steers; hold button to boost; click buttons |
+| ← → or A / D | Bank left / right (banking turns the aeroplane) |
+| ↑ ↓ or W / S | Pitch up / down |
+| Shift / Ctrl (or = / −) | Throttle up / down |
+| Space (hold) | Boost |
+| Enter / Space | Take off / fly again |
+| C | Chase ⇄ cockpit view |
+| P or Esc | Pause |
+| R | Restart |
+| M | Mute |
+
+The mouse steers too: move it off-centre to bank and pitch, hold the button
+to boost, and click the TAKE OFF / FLY AGAIN buttons.
 
 ## Run it
 
+Everything is plain static files — no library, no assets, no network.
+Serve the repo root and open the page:
+
 ```sh
-node serve.ts            # then open http://localhost:8080
+node serve.ts
+# then open http://localhost:8080
 ```
 
-No build step, no dependencies, no network: `game/` is plain static files
-(HTML + ES modules) that run offline in a desktop browser. Demo states for
-screenshots live at `?shot=flight|cockpit|title|landed`.
+Demo states for the screenshots live at `?shot=flight`, `?shot=cockpit`,
+`?shot=title` and `?shot=landed` (see `shots.json`).
 
-To build the make.fun dossier (copies `game/` + `screenshots/` and writes
-`dossier.json`):
+## Build the dossier
+
+`main.ts` copies `game/` and `screenshots/` to the output directory and
+writes `dossier.json`, the summary the judge reads:
 
 ```sh
 mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
 ```
 
-## How it is built
+## Layout
 
-- `game/src/config.js` — course coordinates, limits, scoring, palette.
-- `game/src/world.js` — analytic canyon terrain, colours, seeded scatter.
-- `game/src/flight.js` — flight model, ring/landing/crash rules, demo poses.
-- `game/src/render.js` — software 3-D renderer: sky, terrain mesh, runway,
-  rings, aircraft, cockpit, gauges, HUD, title and end screens.
-- `game/src/audio.js` — WebAudio engine, wind and chimes, all synthesised.
-- `game/src/main.js` — input, game loop, `window.__flight` test hook.
+- `game/index.html` — the 1280×720 canvas page
+- `game/src/config.js` — course, rings, runway, palette, helpers
+- `game/src/world.js` — procedural canyon terrain and set dressing
+- `game/src/flight.js` — flight model, rings, landing, scoring
+- `game/src/render.js` — software 3-D renderer, cockpit, gauges, HUD
+- `game/src/audio.js` — WebAudio engine and sound effects
+- `game/src/main.js` — input, game loop, `window.__flight` test hook
 
-Every pixel and every sound is procedural: no image or audio assets, no
-libraries. MIT licensed — see [LICENSE](LICENSE).
+All art and sound are generated in code. MIT licensed; see `LICENSE`.

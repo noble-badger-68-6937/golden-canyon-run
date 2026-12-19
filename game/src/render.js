@@ -1,23 +1,30 @@
-// Software 3-D renderer on a 1280x720 canvas: sunset sky, terraced
-// canyon mesh, airfield, glowing rings, the Kestrel SK-7, lit gauges
-// and HUD. All procedural — no image assets, no libraries.
+// Rendering for Golden Canyon Run: a small software 3-D pipeline on a
+// 1280x720 canvas. Sky, sun and clouds first, then a camera-relative
+// terrain mesh, the runway, set dressing, rings, the Kestrel herself
+// (chase view) or her cockpit, lit gauges and the HUD. All art is
+// procedural canvas drawing — no assets, no library, no network.
+
 import {
-  PALETTE, RINGS, RUNWAY, VIEW, clamp, feet, formatClock, hash2,
-  headingDeg, knots, lerp, rgbCss,
+  VIEW, RINGS, RING_RADIUS, RUNWAY, PALETTE,
+  clamp, lerp, hash2, headingDegrees, knots, feet, formatClock,
 } from './config.js';
-import {
-  BUILDINGS, CLOUDS, HOUSES, TREES, WINDSOCK, fogged, terrainColour, terrainHeight,
-} from './world.js';
+import { terrainHeight, terrainColour, TREES, HOUSES, CLOUDS, BUILDINGS, WINDSOCK } from './world.js';
 
 export const TITLE_BUTTON = { x: 490, y: 596, w: 300, h: 58 };
 export const END_BUTTON = { x: 530, y: 472, w: 220, h: 52 };
-const W = VIEW.width, H = VIEW.height, FOCAL = VIEW.focal;
+
+const W = VIEW.width;
+const H = VIEW.height;
+const CX = W / 2;
+const CY = H / 2;
 const SUN_DIR = (() => {
-  const v = [-0.52, 0.16, 0.84], m = Math.hypot(...v);
-  return v.map((c) => c / m);
+  const v = [-0.52, 0.16, 0.84];
+  const len = Math.hypot(...v);
+  return v.map((c) => c / len);
 })();
 
-function cameraBasis(game) {
+// Camera basis from yaw/pitch/roll, plus the chase/cockpit eye position.
+function makeCamera(game) {
   const { yaw, pitch, roll } = game;
   const cp = Math.cos(pitch);
   const f = [Math.sin(yaw) * cp, Math.sin(pitch), Math.cos(yaw) * cp];
@@ -27,7 +34,8 @@ function cameraBasis(game) {
     f[2] * r0[0] - f[0] * r0[2],
     f[0] * r0[1] - f[1] * r0[0],
   ];
-  const cr = Math.cos(roll), sr = Math.sin(roll);
+  const cr = Math.cos(roll);
+  const sr = Math.sin(roll);
   const r = r0.map((c, i) => c * cr - u0[i] * sr);
   const u = u0.map((c, i) => c * cr + r0[i] * sr);
   const back = game.camera === 'cockpit' ? -3 : 30;
@@ -37,43 +45,64 @@ function cameraBasis(game) {
     game.y - f[1] * back + u0[1] * lift,
     game.z - f[2] * back + u0[2] * lift,
   ];
-  return { f, r, u, pos };
+  return { f, r, u, pos, yaw };
 }
 
-function projector(cam) {
-  return (x, y, z) => {
-    const d = [x - cam.pos[0], y - cam.pos[1], z - cam.pos[2]];
-    const xc = d[0] * cam.r[0] + d[1] * cam.r[1] + d[2] * cam.r[2];
-    const yc = d[0] * cam.u[0] + d[1] * cam.u[1] + d[2] * cam.u[2];
-    const zc = d[0] * cam.f[0] + d[1] * cam.f[1] + d[2] * cam.f[2];
-    if (zc < 4) return null;
-    return { x: W / 2 + (xc / zc) * FOCAL, y: H / 2 - (yc / zc) * FOCAL, z: zc, scale: FOCAL / zc };
-  };
+function project(cam, x, y, z) {
+  const dx = x - cam.pos[0];
+  const dy = y - cam.pos[1];
+  const dz = z - cam.pos[2];
+  const xc = dx * cam.r[0] + dy * cam.r[1] + dz * cam.r[2];
+  const yc = dx * cam.u[0] + dy * cam.u[1] + dz * cam.u[2];
+  const zc = dx * cam.f[0] + dy * cam.f[1] + dz * cam.f[2];
+  if (zc < 4) return null;
+  return { x: CX + (xc / zc) * VIEW.focal, y: CY - (yc / zc) * VIEW.focal, zc, scale: VIEW.focal / zc };
 }
-const distTo = (cam, x, y, z) => Math.hypot(x - cam.pos[0], y - cam.pos[1], z - cam.pos[2]);
 
-function poly(ctx, pts, fill) {
-  if (pts.some((p) => !p)) return false;
+function poly(ctx, points, fill) {
   ctx.beginPath();
-  ctx.moveTo(pts[0].x, pts[0].y);
-  for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+  points.forEach((p, i) => (i === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
   ctx.closePath();
   ctx.fillStyle = fill;
   ctx.fill();
-  return true;
-}
-function panel(ctx, x, y, w, h, fill = PALETTE.panel, edge = PALETTE.panelEdge) {
-  ctx.beginPath();
-  ctx.roundRect(x, y, w, h, 12);
-  ctx.fillStyle = fill; ctx.fill();
-  ctx.strokeStyle = edge; ctx.lineWidth = 1.5; ctx.stroke();
-}
-function text(ctx, str, x, y, font, colour, align = 'center') {
-  ctx.font = font; ctx.fillStyle = colour; ctx.textAlign = align; ctx.textBaseline = 'middle';
-  ctx.fillText(str, x, y);
 }
 
-function drawSky(ctx, game, cam, project, t) {
+function roundRect(ctx, x, y, w, h, radius) {
+  ctx.beginPath();
+  ctx.moveTo(x + radius, y);
+  ctx.arcTo(x + w, y, x + w, y + h, radius);
+  ctx.arcTo(x + w, y + h, x, y + h, radius);
+  ctx.arcTo(x, y + h, x, y, radius);
+  ctx.arcTo(x, y, x + w, y, radius);
+  ctx.closePath();
+}
+
+function panel(ctx, x, y, w, h, radius = 12) {
+  roundRect(ctx, x, y, w, h, radius);
+  ctx.fillStyle = PALETTE.panel;
+  ctx.fill();
+  ctx.strokeStyle = PALETTE.panelEdge;
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+}
+
+function text(ctx, str, x, y, { font = '16px Verdana', colour = '#fff', align = 'center', glow = 0 } = {}) {
+  // System fonts only, with generic fallbacks where Verdana/Georgia are absent.
+  ctx.font = font.replace('Verdana', 'Verdana, sans-serif').replace('Georgia', 'Georgia, serif');
+  ctx.textAlign = align;
+  ctx.textBaseline = 'middle';
+  if (glow) {
+    ctx.shadowColor = colour;
+    ctx.shadowBlur = glow;
+  }
+  ctx.fillStyle = colour;
+  ctx.fillText(str, x, y);
+  ctx.shadowBlur = 0;
+}
+
+// ---------------------------------------------------------------- sky
+
+function drawSky(ctx, cam, game, t) {
   const grad = ctx.createLinearGradient(0, 0, 0, H);
   grad.addColorStop(0, PALETTE.skyTop);
   grad.addColorStop(0.42, PALETTE.skyMid);
@@ -81,696 +110,890 @@ function drawSky(ctx, game, cam, project, t) {
   grad.addColorStop(1, PALETTE.skyHorizon);
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, W, H);
+
+  // Early stars in the deep blue at the top of the sky.
+  ctx.fillStyle = 'rgba(255,255,255,0.75)';
   for (let i = 0; i < 70; i++) {
-    const x = hash2(i, 7) * W, y = hash2(i, 13) * 190;
-    ctx.fillStyle = `rgba(255,246,220,${0.55 * (1 - y / 190)})`;
-    ctx.fillRect(x, y, 2, 2);
+    const sx = hash2(i, 17) * W;
+    const sy = hash2(i, 43) * 190;
+    const twinkle = 0.4 + 0.6 * Math.abs(Math.sin(t * 1.3 + i));
+    ctx.globalAlpha = twinkle * (1 - sy / 220);
+    ctx.fillRect(sx, sy, 2, 2);
   }
-  const sun = project(
-    cam.pos[0] + SUN_DIR[0] * 5000, cam.pos[1] + SUN_DIR[1] * 5000,
+  ctx.globalAlpha = 1;
+
+  // The setting sun, projected along its direction.
+  const sun = project(cam,
+    cam.pos[0] + SUN_DIR[0] * 5000,
+    cam.pos[1] + SUN_DIR[1] * 5000,
     cam.pos[2] + SUN_DIR[2] * 5000);
   if (sun) {
-    const halo = ctx.createRadialGradient(sun.x, sun.y, 10, sun.x, sun.y, 260);
+    const halo = ctx.createRadialGradient(sun.x, sun.y, 10, sun.x, sun.y, 240);
     halo.addColorStop(0, 'rgba(255,214,140,0.85)');
     halo.addColorStop(0.35, 'rgba(255,170,90,0.35)');
-    halo.addColorStop(1, 'rgba(255,150,80,0)');
+    halo.addColorStop(1, 'rgba(255,160,80,0)');
     ctx.fillStyle = halo;
-    ctx.beginPath(); ctx.arc(sun.x, sun.y, 260, 0, Math.PI * 2); ctx.fill();
-    const disc = ctx.createRadialGradient(sun.x - 8, sun.y - 8, 4, sun.x, sun.y, 34);
-    disc.addColorStop(0, '#fff6d8'); disc.addColorStop(1, '#ffb347');
-    ctx.fillStyle = disc;
-    ctx.beginPath(); ctx.arc(sun.x, sun.y, 34, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath();
+    ctx.arc(sun.x, sun.y, 240, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = PALETTE.sun;
+    ctx.shadowColor = '#ffbe78';
+    ctx.shadowBlur = 46;
+    ctx.beginPath();
+    ctx.arc(sun.x, sun.y, 34, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.shadowBlur = 0;
   }
-  const clouds = CLOUDS
-    .map((c) => ({ c, d: distTo(cam, c.x, c.y, c.z), p: project(c.x, c.y, c.z) }))
-    .filter(({ p, d }) => p && d < 6000 && p.y > -160 && p.y < H)
-    .sort((a, b) => b.d - a.d);
-  for (const { c, p } of clouds) {
-    const w = c.s * p.scale * 1.15, h = w * 0.40;
-    if (w < 24 || w > 1500) continue;
-    ctx.fillStyle = `rgba(255,${182 + Math.round(c.tone * 26)},168,0.40)`;
-    for (const [ox, oy, s] of [[-0.34, 0.10, 0.52], [-0.16, -0.16, 0.66], [0.02, -0.24, 0.78], [0.20, -0.12, 0.64], [0.36, 0.06, 0.5], [0, 0.14, 0.92]]) {
+
+  drawClouds(ctx, cam);
+  drawBirds(ctx, t);
+  void game;
+}
+
+function drawClouds(ctx, cam) {
+  const sorted = CLOUDS
+    .map((c) => ({ c, p: project(cam, c.x, c.y, c.z) }))
+    .filter(({ p }) => p && p.zc < 6000)
+    .sort((a, b) => b.p.zc - a.p.zc);
+  for (const { c, p } of sorted) {
+    const w = c.s * p.scale * 1.15;
+    if (w < 6 || p.x < -w || p.x > W + w) continue;
+    const alpha = clamp(900 / p.zc, 0.18, 0.62);
+    ctx.fillStyle = `rgba(255,${205 + Math.round(c.tone * 30)},${190 + Math.round(c.tone * 40)},${alpha})`;
+    const puffs = [[0, 0, 0.5], [-0.34, 0.08, 0.36], [0.34, 0.06, 0.38], [-0.16, -0.14, 0.34], [0.18, -0.12, 0.32]];
+    for (const [ox, oy, s] of puffs) {
       ctx.beginPath();
-      ctx.ellipse(p.x + ox * w, p.y + oy * h, w * s * 0.5, h * s * 0.62, 0, 0, Math.PI * 2);
+      ctx.ellipse(p.x + ox * w, p.y + oy * w * 0.32, w * s, w * s * 0.30, 0, 0, Math.PI * 2);
       ctx.fill();
     }
-    ctx.fillStyle = 'rgba(255,232,205,0.65)';
+    ctx.fillStyle = `rgba(255,240,220,${alpha * 0.8})`;
     ctx.beginPath();
-    ctx.ellipse(p.x, p.y - h * 0.22, w * 0.34, h * 0.30, 0, 0, Math.PI * 2);
+    ctx.ellipse(p.x, p.y - w * 0.07, w * 0.42, w * 0.11, 0, 0, Math.PI * 2);
     ctx.fill();
   }
-  // Seven swallows, upper left, wings flapping.
-  ctx.strokeStyle = 'rgba(30,34,58,0.8)';
-  ctx.lineWidth = 2.4; ctx.lineCap = 'round';
+}
+
+function drawBirds(ctx, t) {
+  ctx.strokeStyle = 'rgba(40,36,52,0.8)';
+  ctx.lineWidth = 2;
   for (let i = 0; i < 7; i++) {
-    const bx = 110 + i * 48 + Math.sin(t * 0.7 + i) * 8;
-    const by = 84 + (i % 3) * 26 + Math.sin(t * 1.3 + i * 1.7) * 5;
-    const flap = Math.sin(t * 7 + i * 1.3) * 7;
+    const bx = 150 + i * 46 + Math.sin(t * 0.24 + i * 1.7) * 14;
+    const by = 92 + (i % 3) * 26 + Math.cos(t * 0.4 + i) * 6;
+    const flap = Math.sin(t * 7 + i * 1.3) * 5;
     ctx.beginPath();
-    ctx.moveTo(bx - 13, by + flap);
-    ctx.quadraticCurveTo(bx - 4, by - 4, bx, by);
-    ctx.quadraticCurveTo(bx + 4, by - 4, bx + 13, by + flap);
+    ctx.arc(bx - 8, by + flap, 8, Math.PI * 1.15, Math.PI * 1.95);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(bx + 8, by + flap, 8, Math.PI * 1.05, Math.PI * 1.85);
     ctx.stroke();
   }
 }
 
-function drawTerrain(ctx, game, cam, project) {
-  const fh = [Math.sin(game.yaw), Math.cos(game.yaw)];
-  const rh = [Math.cos(game.yaw), -Math.sin(game.yaw)];
-  const rows = [];
-  for (let i = 0; i < 44; i++) {
+// ---------------------------------------------------------------- terrain
+
+function drawTerrain(ctx, cam) {
+  const rows = 44;
+  const cols = 37;
+  const hf = [Math.sin(cam.yaw), Math.cos(cam.yaw)];
+  const hr = [Math.cos(cam.yaw), -Math.sin(cam.yaw)];
+  const grid = [];
+  for (let i = 0; i < rows; i++) {
     const d = 14 * Math.pow(1.155, i);
     const row = [];
-    for (let j = -18; j <= 18; j++) {
-      const lat = (j / 18) * (1.45 * d + 90);
-      const x = cam.pos[0] + fh[0] * d + rh[0] * lat;
-      const z = cam.pos[2] + fh[1] * d + rh[1] * lat;
-      const h = terrainHeight(x, z);
-      row.push({ x, z, h, d, p: project(x, Math.max(h, 0), z) });
+    for (let j = 0; j < cols; j++) {
+      const lateral = ((j / (cols - 1)) * 2 - 1) * (1.45 * d + 90);
+      const wx = cam.pos[0] + hf[0] * d + hr[0] * lateral;
+      const wz = cam.pos[2] + hf[1] * d + hr[1] * lateral;
+      const h = terrainHeight(wx, wz);
+      row.push({ wx, wz, h, d, p: project(cam, wx, Math.max(h, 0), wz) });
     }
-    rows.push(row);
+    grid.push(row);
   }
-  for (let i = rows.length - 2; i >= 0; i--) {
-    for (let j = 0; j < 36; j++) {
-      const a = rows[i][j], b = rows[i][j + 1], c = rows[i + 1][j + 1], e = rows[i + 1][j];
+  // Far rows first so nearer ground paints over the haze.
+  for (let i = rows - 2; i >= 0; i--) {
+    for (let j = 0; j < cols - 1; j++) {
+      const a = grid[i][j];
+      const b = grid[i][j + 1];
+      const c = grid[i + 1][j + 1];
+      const e = grid[i + 1][j];
       if (!a.p || !b.p || !c.p || !e.p) continue;
-      if (Math.max(a.p.y, b.p.y, c.p.y, e.p.y) < -80) continue;
-      const hAvg = (a.h + b.h + c.h + e.h) / 4;
-      const slope = Math.abs(e.h - a.h) / Math.max(1, e.d - a.d)
-        + Math.abs(b.h - a.h) / Math.max(1, (1.45 * a.d + 90) / 18);
-      const sunFace = clamp(0.5 + (a.h - e.h) * 0.012, 0, 1);
-      const colour = fogged(terrainColour(hAvg, slope, sunFace, a.x, a.z), a.d);
-      poly(ctx, [a.p, b.p, c.p, e.p], rgbCss(colour));
+      const hMid = (a.h + b.h + c.h + e.h) / 4;
+      const slope = Math.max(Math.abs(a.h - c.h), Math.abs(b.h - e.h)) /
+        Math.max(8, (grid[i + 1][j].d - a.d));
+      const sunFace = clamp(0.5 + (a.h - b.h) * 0.012, 0, 1);
+      let rgb = terrainColour(a.wx, a.wz, hMid, slope, sunFace);
+      if (hMid < 1.2 && hash2(Math.floor(a.wx / 60), Math.floor(a.wz / 60)) > 0.86) {
+        rgb = [126, 199, 214]; // sun glitter on the sea
+      }
+      const fog = clamp((a.d - 700) / 3400, 0, 0.82);
+      const r = Math.round(lerp(rgb[0], PALETTE.haze[0], fog));
+      const g = Math.round(lerp(rgb[1], PALETTE.haze[1], fog));
+      const bl = Math.round(lerp(rgb[2], PALETTE.haze[2], fog));
+      poly(ctx, [a.p, b.p, c.p, e.p], `rgb(${r},${g},${bl})`);
     }
   }
 }
 
-function quad(ctx, project, pts, fill) {
-  return poly(ctx, pts.map(([x, y, z]) => project(x, y, z)), fill);
+// ---------------------------------------------------------------- runway
+
+function groundQuad(ctx, cam, x0, z0, x1, z1, y, fill) {
+  // Runway quads run north; when the camera sits over the strip (the landed
+  // shot), clip the near edge ahead of the eye instead of dropping the quad.
+  if (z1 > cam.pos[2] + 12) z0 = Math.max(z0, cam.pos[2] + 12);
+  if (z0 >= z1) return null;
+  const pts = [
+    project(cam, x0, y, z0), project(cam, x1, y, z0),
+    project(cam, x1, y, z1), project(cam, x0, y, z1),
+  ];
+  if (pts.some((p) => !p)) return null;
+  poly(ctx, pts, fill);
+  return pts;
 }
 
-function drawRunway(ctx, game, cam, project, t) {
-  if (distTo(cam, 0, 4, 5400) > 5200) return;
-  const { z0, z1, halfWidth: hw, elev } = RUNWAY;
-  const y = elev + 0.35;
-  quad(ctx, project, [[-hw - 46, y - 0.1, z0 - 60], [hw + 46, y - 0.1, z0 - 60],
-    [hw + 46, y - 0.1, z1 + 40], [-hw - 46, y - 0.1, z1 + 40]], '#8a7a5c');
-  quad(ctx, project, [[-hw, y, z0], [hw, y, z0], [hw, y, z1], [-hw, y, z1]], '#33373d');
-  for (const side of [-1, 1]) {
-    quad(ctx, project, [[side * (hw - 2.2), y + 0.05, z0], [side * (hw - 0.8), y + 0.05, z0],
-      [side * (hw - 0.8), y + 0.05, z1], [side * (hw - 2.2), y + 0.05, z1]], '#f2ead8');
+function drawRunway(ctx, cam, t) {
+  const { x, z0, z1, halfWidth, elev } = RUNWAY;
+  const mid = project(cam, x, elev, (z0 + z1) / 2);
+  if (!mid || mid.zc > 4200) return;
+  groundQuad(ctx, cam, x - halfWidth - 30, z0 - 40, x + halfWidth + 30, z1 + 40, elev + 0.15, '#8a7a5c');
+  groundQuad(ctx, cam, x - halfWidth, z0, x + halfWidth, z1, elev + 0.3, '#33373d');
+  // Edge lines.
+  groundQuad(ctx, cam, x - halfWidth, z0, x - halfWidth + 1.6, z1, elev + 0.4, '#e8e4da');
+  groundQuad(ctx, cam, x + halfWidth - 1.6, z0, x + halfWidth, z1, elev + 0.4, '#e8e4da');
+  // Threshold piano keys.
+  for (let i = 0; i < 8; i++) {
+    const kx = x - halfWidth + 4 + i * ((halfWidth * 2 - 8) / 8);
+    groundQuad(ctx, cam, kx, z0 + 8, kx + 4.5, z0 + 52, elev + 0.45, '#f2efe6');
   }
-  for (let i = 0; i < 8; i++) { // threshold piano keys
-    const x = -28 + i * 8;
-    quad(ctx, project, [[x, y + 0.06, z0 + 14], [x + 4.6, y + 0.06, z0 + 14],
-      [x + 4.6, y + 0.06, z0 + 58], [x, y + 0.06, z0 + 58]], '#f6f0dd');
+  // Yellow centreline dashes.
+  for (let z = z0 + 120; z < z1 - 60; z += 84) {
+    groundQuad(ctx, cam, x - 0.9, z, x + 0.9, z + 36, elev + 0.45, '#f2c94c');
   }
-  for (let z = z0 + 110; z < z1 - 60; z += 84) {
-    quad(ctx, project, [[-1.1, y + 0.06, z], [1.1, y + 0.06, z],
-      [1.1, y + 0.06, z + 42], [-1.1, y + 0.06, z + 42]], '#ffd23c');
-  }
-  const num = project(0, y + 0.2, z0 + 96);
-  if (num && num.z < 2400) {
+  // The big 36.
+  const num = project(cam, x, elev + 0.5, z0 + 96);
+  if (num) {
     ctx.save();
     ctx.translate(num.x, num.y);
-    ctx.scale(1, 0.62);
-    text(ctx, '36', 0, 0, `bold ${clamp(num.scale * 34, 10, 120)}px Verdana, "DejaVu Sans", sans-serif`, '#f6f0dd');
+    ctx.scale(1, 0.42);
+    text(ctx, RUNWAY.number, 0, 0, {
+      font: `bold ${Math.max(10, 26 * num.scale)}px Verdana`, colour: 'rgba(242,239,230,0.92)',
+    });
     ctx.restore();
   }
-  for (let z = z0; z <= z1; z += 58) { // edge lights
+  // Edge lights with a warm halo.
+  for (let z = z0; z <= z1; z += 58) {
     for (const side of [-1, 1]) {
-      const p = project(side * (hw + 5), y + 1.2, z);
-      if (!p || p.z > 3000) continue;
-      const r = clamp(p.scale * 1.1, 1.2, 6);
-      ctx.fillStyle = 'rgba(255,214,120,0.35)';
+      const p = project(cam, x + side * (halfWidth + 4), elev + 1.2, z);
+      if (!p) continue;
+      const r = clamp(1.5 * p.scale, 1.2, 5);
+      ctx.fillStyle = 'rgba(255,205,110,0.35)';
       ctx.beginPath(); ctx.arc(p.x, p.y, r * 2.6, 0, Math.PI * 2); ctx.fill();
-      ctx.fillStyle = '#ffe9a8';
+      ctx.fillStyle = '#ffe9b0';
       ctx.beginPath(); ctx.arc(p.x, p.y, r, 0, Math.PI * 2); ctx.fill();
     }
   }
-  for (let i = 0; i < 4; i++) { // PAPI, two white two red
-    const p = project(-hw - 16, y + 1.6, z0 + 150 + i * 14);
+  // PAPI: two white, two red, left of the touchdown zone.
+  for (let i = 0; i < 4; i++) {
+    const p = project(cam, x - halfWidth - 16 - i * 7, elev + 1.4, z0 + 150);
     if (!p) continue;
-    const r = clamp(p.scale * 1.5, 2, 9);
-    ctx.fillStyle = i < 2 ? '#ffffff' : '#ff4030';
-    ctx.shadowColor = ctx.fillStyle; ctx.shadowBlur = 12;
-    ctx.beginPath(); ctx.arc(p.x, p.y, r, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = i < 2 ? '#ffffff' : '#ff4040';
+    ctx.shadowColor = ctx.fillStyle;
+    ctx.shadowBlur = 12;
+    ctx.beginPath(); ctx.arc(p.x, p.y, clamp(1.6 * p.scale, 1.5, 6), 0, Math.PI * 2); ctx.fill();
     ctx.shadowBlur = 0;
   }
-  // Windsock, breathing in the evening breeze.
-  const base = project(WINDSOCK.x, WINDSOCK.y, WINDSOCK.z);
-  const top = project(WINDSOCK.x, WINDSOCK.y + 13, WINDSOCK.z);
-  if (base && top && base.z < 2600) {
-    ctx.strokeStyle = '#e8e2d2'; ctx.lineWidth = Math.max(1.5, base.scale * 0.5);
-    ctx.beginPath(); ctx.moveTo(base.x, base.y); ctx.lineTo(top.x, top.y); ctx.stroke();
-    const sway = Math.sin(t * 2.2) * 4 * top.scale;
-    const len = 17 * top.scale;
-    for (let i = 0; i < 3; i++) {
-      const x0 = top.x + (len / 3) * i, x1 = top.x + (len / 3) * (i + 1);
-      const h0 = (2.6 - i * 0.6) * top.scale, h1 = (2.0 - i * 0.6) * top.scale;
-      const sag = sway * (i + 1) / 3;
-      poly(ctx, [
-        { x: x0, y: top.y - h0 + sag * 0.4 }, { x: x1, y: top.y - h1 + sag },
-        { x: x1, y: top.y + h1 + sag }, { x: x0, y: top.y + h0 + sag * 0.4 },
-      ], i % 2 ? '#f6f0dd' : '#ff7a2f');
-    }
-  }
+  drawWindsock(ctx, cam, t);
 }
 
-function drawBox(ctx, cam, project, b, wall, roof, opts = {}) {
-  const { x, y, z, w, d, ht } = b;
-  const x0 = x - w / 2, x1 = x + w / 2, z0 = z - d / 2, z1 = z + d / 2, y1 = y + ht;
-  const shade = (hex, f) => {
-    const n = parseInt(hex.slice(1), 16);
-    return rgbCss([((n >> 16) & 255) * f, ((n >> 8) & 255) * f, (n & 255) * f].map(Math.round));
-  };
-  const faces = [
-    { pts: [[x0, y, z0], [x1, y, z0], [x1, y1, z0], [x0, y1, z0]], show: cam.pos[2] < z, fill: shade(wall, 0.82) },
-    { pts: [[x1, y, z1], [x0, y, z1], [x0, y1, z1], [x1, y1, z1]], show: cam.pos[2] > z, fill: shade(wall, 0.68) },
-    { pts: [[x0, y, z1], [x0, y, z0], [x0, y1, z0], [x0, y1, z1]], show: cam.pos[0] < x, fill: shade(wall, 1.0) },
-    { pts: [[x1, y, z0], [x1, y, z1], [x1, y1, z1], [x1, y1, z0]], show: cam.pos[0] > x, fill: shade(wall, 0.74) },
-  ];
-  for (const face of faces) if (face.show) quad(ctx, project, face.pts, face.fill);
-  if (opts.gable) {
-    const ry = y1 + ht * 0.5;
-    quad(ctx, project, [[x0 - 1, y1, z0 - 1], [x, ry, z0 - 1], [x, ry, z1 + 1], [x0 - 1, y1, z1 + 1]], shade(roof, 1.05));
-    quad(ctx, project, [[x, ry, z0 - 1], [x1 + 1, y1, z0 - 1], [x1 + 1, y1, z1 + 1], [x, ry, z1 + 1]], shade(roof, 0.78));
-  } else {
-    quad(ctx, project, [[x0 - 1, y1, z0 - 1], [x1 + 1, y1, z0 - 1],
-      [x1 + 1, y1, z1 + 1], [x0 - 1, y1, z1 + 1]], shade(roof, 0.95));
-  }
-  if (opts.door && cam.pos[2] < z) {
-    quad(ctx, project, [[x - w * 0.32, y + 0.4, z0 - 0.3], [x + w * 0.32, y + 0.4, z0 - 0.3],
-      [x + w * 0.32, y + ht * 0.72, z0 - 0.3], [x - w * 0.32, y + ht * 0.72, z0 - 0.3]], '#3d4654');
-  }
-}
-
-function drawDressing(ctx, game, cam, project) {
-  const items = [];
-  for (const tree of TREES) {
-    const d = distTo(cam, tree.x, tree.y, tree.z);
-    if (d < 2400) items.push({ d, draw: () => drawPine(ctx, project, tree) });
-  }
-  for (const house of HOUSES) {
-    const d = distTo(cam, house.x, house.y, house.z);
-    if (d < 3000) items.push({
-      d,
-      draw: () => drawBox(ctx, cam, project, house,
-        house.tone > 0.5 ? '#f3e7cf' : '#e9d9bd', '#b5542f', { gable: true }),
-    });
-  }
-  for (const b of BUILDINGS) {
-    const d = distTo(cam, b.x, b.y, b.z);
-    if (d >= 3400) continue;
-    items.push({
-      d,
-      draw: () => {
-        if (b.kind === 'tower') {
-          drawBox(ctx, cam, project, { ...b, ht: b.ht - 9 }, '#e6dcc4', '#8a7a5c');
-          drawBox(ctx, cam, project,
-            { x: b.x, y: b.y + b.ht - 9, z: b.z, w: b.w + 6, d: b.d + 6, ht: 9 },
-            '#7fd4e8', '#5c4a34');
-        } else if (b.kind === 'hangar') {
-          drawBox(ctx, cam, project, b, '#cbb489',
-            '#7a5c40', { door: true });
-        } else drawBox(ctx, cam, project, b, '#b8a888', '#6e5640');
-      },
-    });
-  }
-  items.sort((a, b) => b.d - a.d);
-  for (const item of items) item.draw();
-}
-
-function drawPine(ctx, project, tree) {
-  const base = project(tree.x, tree.y, tree.z);
-  const top = project(tree.x + tree.lean * tree.size, tree.y + tree.size, tree.z);
-  if (!base || !top || base.x < -80 || base.x > W + 80) return;
-  const h = base.y - top.y;
-  if (h < 3) return;
-  ctx.strokeStyle = '#5c4230';
-  ctx.lineWidth = Math.max(1, h * 0.045);
-  ctx.beginPath(); ctx.moveTo(base.x, base.y); ctx.lineTo(top.x, top.y + h * 0.25); ctx.stroke();
-  const greens = ['#2e5d3a', '#37704a', '#428557'];
-  for (let tier = 0; tier < 3; tier++) {
-    const ty = base.y - h * (0.18 + tier * 0.27);
-    const tw = h * (0.42 - tier * 0.11);
-    const cx = lerp(base.x, top.x, 0.2 + tier * 0.3);
+function drawWindsock(ctx, cam, t) {
+  const base = project(cam, WINDSOCK.x, WINDSOCK.y, WINDSOCK.z);
+  const top = project(cam, WINDSOCK.x, WINDSOCK.y + 13, WINDSOCK.z);
+  if (!base || !top || base.zc > 2600) return;
+  ctx.strokeStyle = '#e8e4da';
+  ctx.lineWidth = Math.max(1, 0.35 * base.scale);
+  ctx.beginPath(); ctx.moveTo(base.x, base.y); ctx.lineTo(top.x, top.y); ctx.stroke();
+  const sway = Math.sin(t * 2.1) * 0.18;
+  const len = 11 * top.scale;
+  for (let i = 0; i < 4; i++) {
+    const x0 = top.x + Math.cos(sway) * len * (i / 4);
+    const y0 = top.y + Math.sin(sway) * len * (i / 4) + i * len * 0.02;
+    const x1 = top.x + Math.cos(sway) * len * ((i + 1) / 4);
+    const y1 = top.y + Math.sin(sway) * len * ((i + 1) / 4) + (i + 1) * len * 0.02;
+    const w0 = (2.4 - i * 0.45) * top.scale;
+    const w1 = (2.4 - (i + 1) * 0.45) * top.scale;
     poly(ctx, [
-      { x: cx - tw / 2, y: ty }, { x: cx + tw / 2, y: ty },
-      { x: cx, y: ty - h * 0.38 },
-    ], greens[tier]);
+      { x: x0, y: y0 - w0 }, { x: x1, y: y1 - w1 },
+      { x: x1, y: y1 + w1 }, { x: x0, y: y0 + w0 },
+    ], i % 2 ? '#f2efe6' : '#f27d26');
   }
 }
 
-function drawRings(ctx, game, cam, project, t) {
-  const order = RINGS.map((ring, i) => ({ ring, i, d: distTo(cam, ring.x, ring.y, ring.z) }))
-    .sort((a, b) => b.d - a.d);
-  for (const { ring, i, d } of order) {
-    const isNext = i === game.nextRing && game.phase !== 'landed';
-    const done = game.ringsDone[i];
-    if (d > (isNext || game.phase === 'title' && i === 0 ? 4200 : 2400)) continue;
-    const centre = project(ring.x, ring.y, ring.z);
-    if (!centre) continue;
-    if (isNext || (game.phase === 'title' && i === 0)) {
-      const groundY = Math.max(terrainHeight(ring.x, ring.z), 0);
-      const topL = project(ring.x - 7, ring.y, ring.z);
-      const topR = project(ring.x + 7, ring.y, ring.z);
-      const botR = project(ring.x + 7, groundY, ring.z);
-      const botL = project(ring.x - 7, groundY, ring.z);
-      if (topL && topR && botR && botL) {
-        const grad = ctx.createLinearGradient(0, topL.y, 0, botL.y);
-        grad.addColorStop(0, 'rgba(255,210,60,0.34)');
-        grad.addColorStop(1, 'rgba(255,210,60,0.02)');
-        poly(ctx, [topL, topR, botR, botL], grad);
+// ---------------------------------------------------------------- dressing
+
+function drawPine(ctx, cam, tree) {
+  const base = project(cam, tree.x, tree.y, tree.z);
+  if (!base || base.zc > 2400) return;
+  const s = tree.size * base.scale;
+  if (s < 2) return;
+  const lean = tree.lean * s;
+  ctx.strokeStyle = '#5a4030';
+  ctx.lineWidth = Math.max(1, s * 0.06);
+  ctx.beginPath();
+  ctx.moveTo(base.x, base.y);
+  ctx.lineTo(base.x + lean, base.y - s * 0.34);
+  ctx.stroke();
+  const tiers = [[0.52, 0.20], [0.40, 0.48], [0.27, 0.74]];
+  tiers.forEach(([halfW, lift], i) => {
+    const green = ['#2e5d3a', '#35704a', '#3f8557'][i];
+    poly(ctx, [
+      { x: base.x + lean * lift - s * halfW, y: base.y - s * lift },
+      { x: base.x + lean * lift + s * halfW, y: base.y - s * lift },
+      { x: base.x + lean, y: base.y - s * (lift + 0.38) },
+    ], green);
+  });
+}
+
+function drawBox(ctx, cam, box, colours) {
+  const { x, y, z, w, d, ht } = box;
+  const corner = (sx, sy, sz) => project(cam, x + sx * w / 2, y + sy * ht, z + sz * d / 2);
+  const c = {
+    nwb: corner(-1, 0, -1), neb: corner(1, 0, -1), seb: corner(1, 0, 1), swb: corner(-1, 0, 1),
+    nwt: corner(-1, 1, -1), net: corner(1, 1, -1), set: corner(1, 1, 1), swt: corner(-1, 1, 1),
+  };
+  if (Object.values(c).some((p) => !p)) return;
+  const camX = cam.pos[0];
+  const camZ = cam.pos[2];
+  // Side faces first, then the roof, choosing the faces turned to camera.
+  if (camZ < z) poly(ctx, [c.nwb, c.neb, c.net, c.nwt], colours.front);
+  else poly(ctx, [c.seb, c.swb, c.swt, c.set], colours.front);
+  if (camX < x) poly(ctx, [c.swb, c.nwb, c.nwt, c.swt], colours.side);
+  else poly(ctx, [c.neb, c.seb, c.set, c.net], colours.side);
+  poly(ctx, [c.nwt, c.net, c.set, c.swt], colours.roof);
+  return c;
+}
+
+function drawDressing(ctx, cam) {
+  const items = [];
+  for (const tree of TREES) items.push({ kind: 'tree', obj: tree, z: tree.z });
+  for (const house of HOUSES) items.push({ kind: 'house', obj: house, z: house.z });
+  for (const b of BUILDINGS) items.push({ kind: 'building', obj: b, z: b.z });
+  items.sort((a, b) => {
+    const da = Math.hypot(a.obj.x - cam.pos[0], a.z - cam.pos[2]);
+    const db = Math.hypot(b.obj.x - cam.pos[0], b.z - cam.pos[2]);
+    return db - da;
+  });
+  for (const { kind, obj } of items) {
+    const dist = Math.hypot(obj.x - cam.pos[0], obj.z - cam.pos[2]);
+    if (kind === 'tree') {
+      drawPine(ctx, cam, obj);
+    } else if (kind === 'house') {
+      if (dist > 3000) continue;
+      const cream = obj.tone > 0.5 ? '#f4ead6' : '#efe0c8';
+      drawBox(ctx, cam, obj, { front: cream, side: '#e2d2b4', roof: '#b5563c' });
+    } else {
+      if (dist > 3400) continue;
+      if (obj.kind === 'tower') {
+        drawBox(ctx, cam, { ...obj, ht: obj.ht - 9 },
+          { front: '#e8e0d0', side: '#d8cdb6', roof: '#c9bda2' });
+        drawBox(ctx, cam, { ...obj, y: obj.y + obj.ht - 9, ht: 9, w: obj.w + 6, d: obj.d + 6 },
+          { front: '#7fd4e8', side: '#5fb8d4', roof: '#4a5a68' });
+      } else if (obj.kind === 'hangar') {
+        drawBox(ctx, cam, obj, { front: '#cbb894', side: '#b8a582', roof: '#8a7a62' });
+      } else {
+        drawBox(ctx, cam, obj, { front: '#d8c8a8', side: '#c4b28e', roof: '#9a6a4c' });
       }
     }
-    const pts = [];
+  }
+}
+
+// ---------------------------------------------------------------- rings
+
+function drawRings(ctx, cam, game, t) {
+  const order = RINGS.map((ring, i) => ({ ring, i, p: project(cam, ring.x, ring.y, ring.z) }))
+    .filter(({ p }) => p)
+    .sort((a, b) => b.p.zc - a.p.zc);
+  for (const { ring, i, p } of order) {
+    const isNext = i === game.nextRing;
+    const done = game.ringsDone[i];
+    if (!isNext && p.zc > (done ? 2400 : 2400)) continue;
+    if (isNext && p.zc > 4200) continue;
+    let colour = PALETTE.cyan;
+    let alpha = 0.62 * clamp(1100 / p.zc, 0.3, 1);
+    if (done) { colour = PALETTE.green; alpha = 0.4; }
+    if (isNext) { colour = PALETTE.gold; alpha = 1; }
+
+    // Gold light pillar under the next ring so it reads from far off.
+    if (isNext && (game.phase === 'flying' || game.phase === 'title' || game.phase === 'paused')) {
+      const groundY = Math.max(terrainHeight(ring.x, ring.z), 0);
+      const foot = project(cam, ring.x, groundY, ring.z);
+      const bottom = project(cam, ring.x, ring.y - RING_RADIUS, ring.z);
+      if (foot && bottom) {
+        const grad = ctx.createLinearGradient(0, bottom.y, 0, foot.y);
+        grad.addColorStop(0, 'rgba(255,210,60,0.5)');
+        grad.addColorStop(1, 'rgba(255,210,60,0)');
+        ctx.strokeStyle = grad;
+        ctx.lineWidth = clamp(6 * p.scale, 2, 26);
+        ctx.beginPath(); ctx.moveTo(bottom.x, bottom.y); ctx.lineTo(foot.x, foot.y); ctx.stroke();
+      }
+    }
+
+    const pulse = isNext ? 1 + 0.16 * Math.sin(4.4 * t) : 1;
+    const width = clamp(p.scale * 3.4, 1.6, 15) * pulse;
+    const points = [];
     for (let k = 0; k <= 40; k++) {
       const a = (k / 40) * Math.PI * 2;
-      pts.push(project(ring.x + Math.cos(a) * ring.radius,
-        ring.y + Math.sin(a) * ring.radius, ring.z));
+      points.push(project(cam,
+        ring.x + Math.cos(a) * RING_RADIUS,
+        ring.y + Math.sin(a) * RING_RADIUS,
+        ring.z));
     }
-    const pulse = isNext ? 1 + 0.16 * Math.sin(t * 4.4) : 1;
-    const width = clamp(centre.scale * 3.4, 1.6, 15) * pulse;
-    const colour = done ? PALETTE.green : isNext || game.phase === 'title' && i === 0
-      ? PALETTE.gold : PALETTE.cyan;
-    ctx.save();
-    ctx.globalAlpha = done ? 0.4 : isNext ? 1 : 0.62 * clamp(1100 / d, 0.3, 1);
+    if (points.some((q) => !q)) continue;
+    ctx.globalAlpha = alpha;
     ctx.strokeStyle = colour;
     ctx.lineWidth = width;
     ctx.shadowColor = colour;
-    ctx.shadowBlur = isNext ? 22 : 10;
-    ctx.lineJoin = 'round';
+    ctx.shadowBlur = isNext ? 26 : 12;
     ctx.beginPath();
-    let pen = false;
-    for (const p of pts) {
-      if (!p) { pen = false; continue; }
-      if (!pen) { ctx.moveTo(p.x, p.y); pen = true; } else ctx.lineTo(p.x, p.y);
-    }
+    points.forEach((q, k) => (k === 0 ? ctx.moveTo(q.x, q.y) : ctx.lineTo(q.x, q.y)));
     ctx.stroke();
     ctx.shadowBlur = 0;
-    ctx.strokeStyle = 'rgba(255,255,255,0.85)';
+    ctx.strokeStyle = 'rgba(255,255,255,0.9)';
     ctx.lineWidth = Math.max(1, width * 0.32);
     ctx.beginPath();
-    pen = false;
-    for (const p of pts) {
-      if (!p) { pen = false; continue; }
-      if (!pen) { ctx.moveTo(p.x, p.y); pen = true; } else ctx.lineTo(p.x, p.y);
-    }
+    points.forEach((q, k) => (k === 0 ? ctx.moveTo(q.x, q.y) : ctx.lineTo(q.x, q.y)));
     ctx.stroke();
-    ctx.restore();
-    for (const side of [-1, 1]) { // foot lamps
-      const p = project(ring.x + side * ring.radius * 0.72,
-        ring.y - ring.radius * 0.72, ring.z);
-      if (!p) continue;
+    ctx.globalAlpha = 1;
+
+    // Foot lamps at the bottom of the ring.
+    for (const side of [-1, 1]) {
+      const lamp = project(cam, ring.x + side * RING_RADIUS * 0.72,
+        ring.y - RING_RADIUS * 0.7, ring.z);
+      if (!lamp) continue;
       ctx.fillStyle = colour;
-      ctx.shadowColor = colour; ctx.shadowBlur = 12;
-      ctx.beginPath(); ctx.arc(p.x, p.y, clamp(p.scale * 1.6, 1.6, 7), 0, Math.PI * 2); ctx.fill();
+      ctx.shadowColor = colour;
+      ctx.shadowBlur = 14;
+      ctx.beginPath();
+      ctx.arc(lamp.x, lamp.y, clamp(1.8 * p.scale, 1.5, 6), 0, Math.PI * 2);
+      ctx.fill();
       ctx.shadowBlur = 0;
     }
-    if (done && centre.scale > 0.12) {
-      const s = clamp(centre.scale * 22, 6, 44);
+
+    if (done) {
+      const s = clamp(14 * p.scale, 6, 34);
       ctx.strokeStyle = PALETTE.green;
       ctx.lineWidth = Math.max(2, s * 0.16);
-      ctx.lineCap = 'round';
       ctx.beginPath();
-      ctx.moveTo(centre.x - s * 0.7, centre.y);
-      ctx.lineTo(centre.x - s * 0.2, centre.y + s * 0.55);
-      ctx.lineTo(centre.x + s * 0.8, centre.y - s * 0.6);
+      ctx.moveTo(p.x - s * 0.6, p.y);
+      ctx.lineTo(p.x - s * 0.15, p.y + s * 0.5);
+      ctx.lineTo(p.x + s * 0.65, p.y - s * 0.55);
       ctx.stroke();
     }
+
     if (isNext && game.phase === 'flying') {
-      const label = project(ring.x, ring.y + ring.radius + 20, ring.z);
-      if (label) {
-        const str = `RING ${i + 1} · ${Math.round(d)} m`;
-        ctx.font = 'bold 17px Verdana, "DejaVu Sans", sans-serif';
-        const w = ctx.measureText(str).width + 30;
-        panel(ctx, label.x - w / 2, label.y - 16, w, 32, 'rgba(90,58,8,0.78)', PALETTE.gold);
-        text(ctx, str, label.x, label.y + 1, 'bold 17px Verdana, "DejaVu Sans", sans-serif', '#ffe9a8');
-      }
+      const dist = Math.round(Math.hypot(game.x - ring.x, game.y - ring.y, game.z - ring.z));
+      const label = `RING ${i + 1} · ${dist} m`;
+      ctx.font = 'bold 15px Verdana';
+      const wLabel = ctx.measureText(label).width + 26;
+      const lx = clamp(p.x - wLabel / 2, 8, W - wLabel - 8);
+      const ly = clamp(p.y - RING_RADIUS * p.scale - 44, 76, H - 160);
+      panel(ctx, lx, ly, wLabel, 30, 15);
+      text(ctx, label, lx + wLabel / 2, ly + 15, {
+        font: 'bold 15px Verdana', colour: PALETTE.gold,
+      });
     }
   }
 }
 
+// ---------------------------------------------------------------- aircraft
+
 function drawAircraft(ctx, game, t) {
+  const cx = CX;
+  const cy = 464 - game.pitch * 90;
   ctx.save();
-  ctx.translate(W / 2, 464 - game.pitch * 90);
+  ctx.translate(cx, cy);
   ctx.rotate(game.roll * 0.82);
   ctx.scale(0.92, 0.92);
-  // Exhaust puffs trailing toward the viewer.
+
+  // Exhaust puffs trailing from the cowling.
   for (let i = 0; i < 5; i++) {
-    const py = 128 + i * 17 + Math.sin(t * 9 + i) * 3;
-    ctx.fillStyle = `rgba(240,230,215,${0.20 - i * 0.032})`;
+    const drift = ((t * 2.2 + i * 0.2) % 1);
+    ctx.fillStyle = `rgba(240,235,225,${0.28 * (1 - drift)})`;
     ctx.beginPath();
-    ctx.ellipse(Math.sin(t * 5 + i * 2) * 5, py, 13 + i * 6, 8 + i * 3.4, 0, 0, Math.PI * 2);
+    ctx.ellipse(-14 - drift * 30, 44 + drift * 52, 7 + drift * 16, 5 + drift * 10, 0, 0, Math.PI * 2);
     ctx.fill();
   }
-  // Tailplane and scarlet fin.
-  const tailGrad = ctx.createLinearGradient(-90, 0, 90, 0);
-  tailGrad.addColorStop(0, '#e8d9ba'); tailGrad.addColorStop(0.5, '#f9efdb');
-  tailGrad.addColorStop(1, '#e0cda6');
-  poly(ctx, [{ x: -88, y: 116 }, { x: -74, y: 94 }, { x: 74, y: 94 }, { x: 88, y: 116 },
-    { x: 60, y: 126 }, { x: -60, y: 126 }], tailGrad);
-  poly(ctx, [{ x: -7, y: 124 }, { x: -5, y: 58 }, { x: 3, y: 40 }, { x: 9, y: 70 },
-    { x: 8, y: 124 }], PALETTE.scarlet);
-  ctx.fillStyle = '#fff6e0';
-  ctx.beginPath(); ctx.arc(1, 74, 6.5, 0, Math.PI * 2); ctx.fill();
-  // Main wing, span 436, scarlet tips.
-  const wingGrad = ctx.createLinearGradient(0, -40, 0, 26);
-  wingGrad.addColorStop(0, '#fbf2de'); wingGrad.addColorStop(1, '#e6d3ab');
-  poly(ctx, [{ x: -218, y: -16 }, { x: -120, y: -34 }, { x: 120, y: -34 }, { x: 218, y: -16 },
-    { x: 206, y: 14 }, { x: 90, y: 24 }, { x: -90, y: 24 }, { x: -206, y: 14 }], wingGrad);
-  poly(ctx, [{ x: -218, y: -16 }, { x: -164, y: -25 }, { x: -158, y: 18 }, { x: -206, y: 14 }], PALETTE.scarlet);
-  poly(ctx, [{ x: 218, y: -16 }, { x: 164, y: -25 }, { x: 158, y: 18 }, { x: 206, y: 14 }], PALETTE.scarlet);
-  ctx.strokeStyle = 'rgba(120,90,60,0.55)';
-  ctx.lineWidth = 2;
+
+  // Tailplane and scarlet fin (behind the fuselage from this angle).
+  const tailGrad = ctx.createLinearGradient(-110, 0, 110, 0);
+  tailGrad.addColorStop(0, PALETTE.scarlet);
+  tailGrad.addColorStop(0.18, PALETTE.cream);
+  tailGrad.addColorStop(0.82, PALETTE.cream);
+  tailGrad.addColorStop(1, PALETTE.scarlet);
+  ctx.fillStyle = tailGrad;
+  ctx.beginPath();
+  ctx.moveTo(-112, 62); ctx.lineTo(-30, 48); ctx.lineTo(30, 48); ctx.lineTo(112, 62);
+  ctx.lineTo(104, 78); ctx.lineTo(-104, 78);
+  ctx.closePath(); ctx.fill();
+  ctx.fillStyle = PALETTE.scarlet;
+  ctx.beginPath();
+  ctx.moveTo(-7, 58); ctx.lineTo(0, 6); ctx.lineTo(13, 14); ctx.lineTo(9, 58);
+  ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#ffffff';
+  ctx.beginPath(); ctx.arc(3, 30, 5, 0, Math.PI * 2); ctx.fill();
+
+  // Main wing: cream with scarlet tips, aileron lines, SK-7 on both sides.
+  const wingGrad = ctx.createLinearGradient(-218, 0, 218, 0);
+  wingGrad.addColorStop(0, PALETTE.scarlet);
+  wingGrad.addColorStop(0.14, '#f3e3c2');
+  wingGrad.addColorStop(0.5, '#fff6e0');
+  wingGrad.addColorStop(0.86, '#f3e3c2');
+  wingGrad.addColorStop(1, PALETTE.scarlet);
+  ctx.fillStyle = wingGrad;
+  ctx.shadowColor = 'rgba(60,30,20,0.35)';
+  ctx.shadowBlur = 10;
+  ctx.beginPath();
+  ctx.moveTo(-218, -6);
+  ctx.quadraticCurveTo(-120, -26, -34, -20);
+  ctx.lineTo(34, -20);
+  ctx.quadraticCurveTo(120, -26, 218, -6);
+  ctx.lineTo(206, 22);
+  ctx.quadraticCurveTo(110, 8, 30, 12);
+  ctx.lineTo(-30, 12);
+  ctx.quadraticCurveTo(-110, 8, -206, 22);
+  ctx.closePath(); ctx.fill();
+  ctx.shadowBlur = 0;
+  ctx.strokeStyle = 'rgba(120,80,50,0.55)';
+  ctx.lineWidth = 1.6;
   for (const side of [-1, 1]) {
     ctx.beginPath();
-    ctx.moveTo(side * 92, 12); ctx.lineTo(side * 196, 2);
-    ctx.moveTo(side * 96, -22); ctx.lineTo(side * 150, -27);
+    ctx.moveTo(side * 128, -14);
+    ctx.quadraticCurveTo(side * 168, -10, side * 202, 2);
     ctx.stroke();
-    ctx.save();
-    ctx.translate(side * 122, -4);
-    ctx.rotate(side * 0.045);
-    text(ctx, 'SK-7', 0, 0, 'bold 21px Verdana, "DejaVu Sans", sans-serif', '#8a3b2e');
-    ctx.restore();
+    text(ctx, 'SK-7', side * 150, 2, {
+      font: 'bold 17px Verdana', colour: PALETTE.scarlet,
+    });
   }
-  // Fuselage with scarlet spine.
-  const fuseGrad = ctx.createLinearGradient(-42, 0, 42, 0);
-  fuseGrad.addColorStop(0, '#dcc49c'); fuseGrad.addColorStop(0.5, '#fdf6e3');
-  fuseGrad.addColorStop(1, '#d3ba90');
+
+  // Fuselage with a scarlet spine stripe.
+  const fuseGrad = ctx.createLinearGradient(-34, 0, 34, 0);
+  fuseGrad.addColorStop(0, '#e6d3ae');
+  fuseGrad.addColorStop(0.5, '#fff8e6');
+  fuseGrad.addColorStop(1, '#e6d3ae');
+  ctx.fillStyle = fuseGrad;
   ctx.beginPath();
-  ctx.moveTo(-17, 122);
-  ctx.bezierCurveTo(-40, 60, -44, -10, -36, -62);
-  ctx.bezierCurveTo(-30, -96, 30, -96, 36, -62);
-  ctx.bezierCurveTo(44, -10, 40, 60, 17, 122);
-  ctx.closePath();
-  ctx.fillStyle = fuseGrad; ctx.fill();
-  ctx.strokeStyle = 'rgba(130,95,60,0.5)'; ctx.lineWidth = 2; ctx.stroke();
-  poly(ctx, [{ x: -6, y: 120 }, { x: -5, y: 18 }, { x: 5, y: 18 }, { x: 6, y: 120 }],
-    PALETTE.scarlet);
-  // Glass canopy, helmet, glint.
-  const glass = ctx.createLinearGradient(-34, -80, 34, 10);
-  glass.addColorStop(0, '#9fe3ea'); glass.addColorStop(0.45, '#2e7d96');
-  glass.addColorStop(1, '#17455e');
+  ctx.moveTo(-30, 66);
+  ctx.quadraticCurveTo(-36, 6, -24, -44);
+  ctx.quadraticCurveTo(-12, -72, 0, -74);
+  ctx.quadraticCurveTo(12, -72, 24, -44);
+  ctx.quadraticCurveTo(36, 6, 30, 66);
+  ctx.quadraticCurveTo(0, 78, -30, 66);
+  ctx.closePath(); ctx.fill();
+  ctx.fillStyle = PALETTE.scarlet;
   ctx.beginPath();
-  ctx.ellipse(0, -34, 31, 50, 0, 0, Math.PI * 2);
-  ctx.fillStyle = glass; ctx.fill();
-  ctx.strokeStyle = '#7a4a34'; ctx.lineWidth = 3; ctx.stroke();
-  ctx.beginPath(); ctx.arc(0, -22, 16, Math.PI, 0);
-  ctx.fillStyle = '#f6ead2'; ctx.fill();
-  ctx.beginPath(); ctx.arc(0, -22, 16, Math.PI * 1.05, Math.PI * 1.55);
-  ctx.lineTo(0, -22); ctx.fillStyle = PALETTE.scarlet; ctx.fill();
-  ctx.fillStyle = 'rgba(20,30,50,0.85)';
-  ctx.beginPath(); ctx.ellipse(0, -16, 11, 5, 0, 0, Math.PI * 2); ctx.fill();
-  ctx.strokeStyle = 'rgba(255,255,255,0.75)';
-  ctx.lineWidth = 5; ctx.lineCap = 'round';
-  ctx.beginPath(); ctx.moveTo(-18, -70); ctx.quadraticCurveTo(-24, -40, -16, -14); ctx.stroke();
-  // Cowling, prop blur and spinner.
-  ctx.beginPath(); ctx.ellipse(0, -88, 38, 26, 0, 0, Math.PI * 2);
-  ctx.fillStyle = '#e9d8b4'; ctx.fill();
-  ctx.strokeStyle = 'rgba(130,95,60,0.55)'; ctx.lineWidth = 2; ctx.stroke();
-  ctx.beginPath(); ctx.ellipse(0, -100, 118, 17, 0, 0, Math.PI * 2);
-  ctx.fillStyle = 'rgba(70,58,48,0.20)'; ctx.fill();
-  ctx.strokeStyle = 'rgba(60,48,40,0.65)';
-  ctx.lineWidth = 7;
-  const blade = t * 46;
-  for (const off of [0, Math.PI]) {
+  ctx.moveTo(-6, 68); ctx.lineTo(-4, -6); ctx.lineTo(4, -6); ctx.lineTo(6, 68);
+  ctx.quadraticCurveTo(0, 72, -6, 68);
+  ctx.closePath(); ctx.fill();
+
+  // Glass canopy with a glint and the pilot's white-and-red helmet.
+  const canopyGrad = ctx.createLinearGradient(-22, -58, 22, -8);
+  canopyGrad.addColorStop(0, '#bfeaf2');
+  canopyGrad.addColorStop(0.45, '#3d8fa8');
+  canopyGrad.addColorStop(1, '#1d4e63');
+  ctx.fillStyle = canopyGrad;
+  ctx.beginPath();
+  ctx.ellipse(0, -34, 21, 30, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#f4f0e6';
+  ctx.beginPath(); ctx.arc(0, -30, 10.5, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = PALETTE.scarlet;
+  ctx.beginPath(); ctx.arc(0, -33, 10.5, Math.PI, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = 'rgba(255,255,255,0.85)';
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.arc(-4, -40, 13, Math.PI * 1.05, Math.PI * 1.55);
+  ctx.stroke();
+
+  // Cowling, prop blur and spinning blades with a yellow spinner.
+  ctx.fillStyle = PALETTE.scarlet;
+  ctx.beginPath();
+  ctx.ellipse(0, -70, 25, 15, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = 'rgba(50,44,40,0.28)';
+  ctx.beginPath();
+  ctx.ellipse(0, -78, 86, 13, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(60,50,44,0.75)';
+  ctx.lineWidth = 5;
+  const bladeAngle = t * 46;
+  for (let i = 0; i < 2; i++) {
+    const a = bladeAngle + i * Math.PI;
     ctx.beginPath();
-    ctx.moveTo(Math.cos(blade + off) * 14, -100 + Math.sin(blade + off) * 2.4);
-    ctx.lineTo(Math.cos(blade + off) * 112, -100 + Math.sin(blade + off) * 15);
+    ctx.moveTo(Math.cos(a) * -80, -78 + Math.sin(a) * 11);
+    ctx.lineTo(Math.cos(a) * 80, -78 - Math.sin(a) * 11);
     ctx.stroke();
   }
-  ctx.beginPath(); ctx.ellipse(0, -100, 13, 10, 0, 0, Math.PI * 2);
-  ctx.fillStyle = '#ffd23c'; ctx.fill();
-  // Nav lights and tail strobe.
-  for (const [x, colour] of [[-214, '#ff3040'], [214, '#2eff7a']]) {
-    ctx.fillStyle = colour; ctx.shadowColor = colour; ctx.shadowBlur = 16;
-    ctx.beginPath(); ctx.arc(x, -2, 6, 0, Math.PI * 2); ctx.fill();
-  }
-  ctx.shadowBlur = 0;
-  if (Math.sin(t * 5.2) > 0.55) {
-    ctx.fillStyle = '#ffffff'; ctx.shadowColor = '#ffffff'; ctx.shadowBlur = 18;
-    ctx.beginPath(); ctx.arc(0, 124, 5, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = PALETTE.gold;
+  ctx.beginPath(); ctx.arc(0, -78, 8, 0, Math.PI * 2); ctx.fill();
+
+  // Navigation lights: red port, green starboard, white tail strobe.
+  const nav = (x, y, colour) => {
+    ctx.fillStyle = colour;
+    ctx.shadowColor = colour;
+    ctx.shadowBlur = 16;
+    ctx.beginPath(); ctx.arc(x, y, 5, 0, Math.PI * 2); ctx.fill();
     ctx.shadowBlur = 0;
-  }
+  };
+  nav(-214, 2, '#ff4040');
+  nav(214, 2, '#3dff7a');
+  if (Math.sin(5.2 * t) > 0.55) nav(0, 74, '#ffffff');
+
   ctx.restore();
 }
 
-function drawGauge(ctx, cx, cy, r, label, value, min, max, shown, dangerFrom = Infinity) {
-  const face = ctx.createRadialGradient(cx - r * 0.3, cy - r * 0.35, r * 0.15, cx, cy, r);
-  face.addColorStop(0, '#2c3550'); face.addColorStop(1, '#11172a');
-  ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2);
-  ctx.fillStyle = face; ctx.fill();
-  ctx.strokeStyle = '#c9a45c'; ctx.lineWidth = 3; ctx.stroke();
-  ctx.beginPath(); ctx.arc(cx, cy, r * 0.84, 0, Math.PI * 2);
-  ctx.strokeStyle = 'rgba(255,179,71,0.55)'; ctx.lineWidth = 1.6; ctx.stroke();
+// ---------------------------------------------------------------- gauges
+
+function drawGauge(ctx, cx, cy, r, label, value, min, max, display, dangerFrom = null) {
+  ctx.fillStyle = '#141a24';
+  ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = PALETTE.amber;
+  ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.arc(cx, cy, r - 3, 0, Math.PI * 2); ctx.stroke();
+  ctx.strokeStyle = 'rgba(255,179,71,0.35)';
+  ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.arc(cx, cy, r - 9, 0, Math.PI * 2); ctx.stroke();
+
   for (let i = 0; i <= 10; i++) {
     const frac = i / 10;
-    const a = ((135 + frac * 270) * Math.PI) / 180;
-    const v = min + frac * (max - min);
-    ctx.strokeStyle = v >= dangerFrom ? '#ff5040' : '#e8dcc0';
-    ctx.lineWidth = i % 5 === 0 ? 3 : 1.8;
+    const a = ((135 + 270 * frac) * Math.PI) / 180;
+    const v = min + (max - min) * frac;
+    const danger = dangerFrom !== null && v >= dangerFrom;
+    ctx.strokeStyle = danger ? '#ff5040' : '#f2e8d5';
+    ctx.lineWidth = i % 5 === 0 ? 2.6 : 1.4;
     ctx.beginPath();
-    ctx.moveTo(cx + Math.cos(a) * r * 0.68, cy + Math.sin(a) * r * 0.68);
-    ctx.lineTo(cx + Math.cos(a) * r * 0.80, cy + Math.sin(a) * r * 0.80);
+    ctx.moveTo(cx + Math.cos(a) * (r - 12), cy + Math.sin(a) * (r - 12));
+    ctx.lineTo(cx + Math.cos(a) * (r - 19), cy + Math.sin(a) * (r - 19));
     ctx.stroke();
   }
+
   const frac = clamp((value - min) / (max - min), 0, 1);
-  const a = ((135 + frac * 270) * Math.PI) / 180;
+  const a = ((135 + 270 * frac) * Math.PI) / 180;
   ctx.strokeStyle = PALETTE.amber;
-  ctx.shadowColor = PALETTE.amber; ctx.shadowBlur = 8;
-  ctx.lineWidth = Math.max(2.5, r * 0.07); ctx.lineCap = 'round';
+  ctx.lineWidth = 3;
+  ctx.shadowColor = PALETTE.amber;
+  ctx.shadowBlur = 8;
   ctx.beginPath();
   ctx.moveTo(cx - Math.cos(a) * r * 0.16, cy - Math.sin(a) * r * 0.16);
-  ctx.lineTo(cx + Math.cos(a) * r * 0.66, cy + Math.sin(a) * r * 0.66);
+  ctx.lineTo(cx + Math.cos(a) * (r - 15), cy + Math.sin(a) * (r - 15));
   ctx.stroke();
   ctx.shadowBlur = 0;
-  ctx.beginPath(); ctx.arc(cx, cy, r * 0.11, 0, Math.PI * 2);
-  ctx.fillStyle = '#e8dcc0'; ctx.fill();
-  text(ctx, label, cx, cy - r * 0.52, `bold ${Math.max(8, r * 0.19)}px Verdana, "DejaVu Sans", sans-serif`, '#cdbb92');
-  text(ctx, shown, cx, cy + r * 0.52, `bold ${Math.max(11, r * 0.34)}px Verdana, "DejaVu Sans", sans-serif`, '#ffe9a8');
+  ctx.fillStyle = '#f2e8d5';
+  ctx.beginPath(); ctx.arc(cx, cy, 4, 0, Math.PI * 2); ctx.fill();
+
+  text(ctx, label, cx, cy - r * 0.5, { font: `bold ${Math.max(7, r * 0.17)}px Verdana`, colour: '#cfe3ee' });
+  text(ctx, display, cx, cy + r * 0.48, { font: `bold ${Math.max(10, r * 0.3)}px Verdana`, colour: '#ffe9b0' });
 }
 
 function gaugeSet(ctx, game, cy, r, gap) {
   const kt = knots(game.speed);
   const ft = feet(game.y);
-  const hdg = headingDeg(game.yaw);
-  const vs = game.verticalSpeed * 196.85;
-  const xs = [W / 2 - gap * 1.5, W / 2 - gap * 0.5, W / 2 + gap * 0.5, W / 2 + gap * 1.5];
-  drawGauge(ctx, xs[0], cy, r, 'AIRSPEED KT', kt, 0, 200, String(Math.round(kt)), 175);
-  drawGauge(ctx, xs[1], cy, r, 'ALTITUDE FT', ft % 10000, 0, 10000, String(Math.round(ft)));
-  drawGauge(ctx, xs[2], cy, r, 'HEADING', hdg, 0, 360, `${String(Math.round(hdg)).padStart(3, '0')}°`);
-  drawGauge(ctx, xs[3], cy, r, 'VERT FT/MIN', vs, -2000, 2000,
-    `${vs >= 0 ? '+' : ''}${Math.round(vs / 10) * 10}`);
+  const hdg = headingDegrees(game.yaw);
+  const vsFpm = game.verticalSpeed * 196.85;
+  const centres = [CX - gap * 1.5, CX - gap * 0.5, CX + gap * 0.5, CX + gap * 1.5];
+  drawGauge(ctx, centres[0], cy, r, 'AIRSPEED KT', kt, 0, 200, String(Math.round(kt)), 175);
+  drawGauge(ctx, centres[1], cy, r, 'ALTITUDE FT', ft % 10000, 0, 10000, String(Math.round(ft)));
+  drawGauge(ctx, centres[2], cy, r, 'HEADING', hdg, 0, 360, `${String(Math.round(hdg)).padStart(3, '0')}°`);
+  drawGauge(ctx, centres[3], cy, r, 'VERT FT/MIN', vsFpm, -2000, 2000,
+    `${vsFpm >= 0 ? '+' : ''}${Math.round(vsFpm)}`);
+}
+
+function drawInstrumentStrip(ctx, game) {
+  panel(ctx, 238, 622, 804, 98, 16);
+  gaugeSet(ctx, game, 671, 40, 132);
+  // Throttle bar and G meter on the left.
+  text(ctx, 'THROTTLE', 300, 646, { font: 'bold 11px Verdana', colour: '#cfe3ee' });
+  roundRect(ctx, 258, 656, 84, 12, 6);
+  ctx.fillStyle = 'rgba(255,255,255,0.16)';
+  ctx.fill();
+  roundRect(ctx, 258, 656, 84 * game.throttle, 12, 6);
+  ctx.fillStyle = PALETTE.amber;
+  ctx.fill();
+  text(ctx, `G ${game.gForce.toFixed(1)}`, 300, 692, { font: 'bold 14px Verdana', colour: '#ffe9b0' });
+  text(ctx, 'C COCKPIT', 972, 652, { font: 'bold 12px Verdana', colour: '#cfe3ee' });
+  text(ctx, 'M SOUND', 972, 680, { font: 'bold 12px Verdana', colour: '#cfe3ee' });
 }
 
 function drawCockpit(ctx, game, t) {
   // Windshield pillars.
   for (const side of [-1, 1]) {
-    const xEdge = side < 0 ? 0 : W;
-    const xIn = W / 2 + side * 472;
-    poly(ctx, [
-      { x: xEdge, y: 0 }, { x: xIn, y: 0 }, { x: W / 2 + side * 548, y: 540 },
-      { x: xEdge, y: 620 },
-    ], 'rgba(24,26,38,0.92)');
-    ctx.strokeStyle = 'rgba(255,190,110,0.35)'; ctx.lineWidth = 3;
+    const grad = ctx.createLinearGradient(side < 0 ? 0 : W, 0, side < 0 ? 190 : W - 190, 0);
+    grad.addColorStop(0, '#10151f');
+    grad.addColorStop(1, 'rgba(16,21,31,0)');
+    ctx.fillStyle = grad;
     ctx.beginPath();
-    ctx.moveTo(xIn, 0); ctx.lineTo(W / 2 + side * 548, 540); ctx.stroke();
+    if (side < 0) {
+      ctx.moveTo(0, 0); ctx.lineTo(150, 0); ctx.lineTo(230, H); ctx.lineTo(0, H);
+    } else {
+      ctx.moveTo(W, 0); ctx.lineTo(W - 150, 0); ctx.lineTo(W - 230, H); ctx.lineTo(W, H);
+    }
+    ctx.closePath(); ctx.fill();
   }
-  // Scarlet cowling hump and prop blur.
+  // Scarlet cowling hump with its yellow stripe and the prop blur.
+  ctx.fillStyle = PALETTE.scarlet;
   ctx.beginPath();
-  ctx.ellipse(W / 2, 568, 222, 82, 0, Math.PI, 0);
-  ctx.closePath();
-  const cowl = ctx.createLinearGradient(0, 478, 0, 565);
-  cowl.addColorStop(0, '#e04755'); cowl.addColorStop(1, '#8e1f2c');
-  ctx.fillStyle = cowl; ctx.fill();
-  ctx.beginPath(); ctx.ellipse(W / 2, 512, 196, 30, 0, Math.PI * 1.08, Math.PI * 1.92);
-  ctx.strokeStyle = '#ffd23c'; ctx.lineWidth = 7; ctx.stroke();
-  ctx.beginPath(); ctx.ellipse(W / 2, 508, 138, 19, 0, 0, Math.PI * 2);
-  ctx.fillStyle = 'rgba(70,58,48,0.22)'; ctx.fill();
-  ctx.strokeStyle = 'rgba(50,40,34,0.6)'; ctx.lineWidth = 6; ctx.lineCap = 'round';
-  const blade = t * 46;
-  for (const off of [0, Math.PI]) {
-    ctx.beginPath();
-    ctx.moveTo(W / 2 + Math.cos(blade + off) * 16, 508 + Math.sin(blade + off) * 3);
-    ctx.lineTo(W / 2 + Math.cos(blade + off) * 132, 508 + Math.sin(blade + off) * 17);
-    ctx.stroke();
-  }
-  // Instrument panel.
+  ctx.moveTo(430, 560);
+  ctx.quadraticCurveTo(500, 498, CX, 498);
+  ctx.quadraticCurveTo(780, 498, 850, 560);
+  ctx.lineTo(850, 600); ctx.lineTo(430, 600);
+  ctx.closePath(); ctx.fill();
+  ctx.fillStyle = PALETTE.gold;
+  ctx.beginPath();
+  ctx.moveTo(612, 492); ctx.lineTo(668, 492); ctx.lineTo(660, 560); ctx.lineTo(620, 560);
+  ctx.closePath(); ctx.fill();
+  ctx.fillStyle = 'rgba(50,44,40,0.30)';
+  ctx.beginPath();
+  ctx.ellipse(CX, 508, 138, 17, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(60,50,44,0.7)';
+  ctx.lineWidth = 6;
+  const a = t * 46;
+  ctx.beginPath();
+  ctx.moveTo(CX - Math.cos(a) * 132, 508 + Math.sin(a) * 15);
+  ctx.lineTo(CX + Math.cos(a) * 132, 508 - Math.sin(a) * 15);
+  ctx.stroke();
+  ctx.fillStyle = PALETTE.gold;
+  ctx.beginPath(); ctx.arc(CX, 508, 10, 0, Math.PI * 2); ctx.fill();
+
+  // The panel itself, curving up from the bottom of the frame.
+  const panelGrad = ctx.createLinearGradient(0, 512, 0, H);
+  panelGrad.addColorStop(0, '#232c3c');
+  panelGrad.addColorStop(1, '#11161f');
+  ctx.fillStyle = panelGrad;
   ctx.beginPath();
   ctx.moveTo(120, H);
-  ctx.quadraticCurveTo(W / 2, 428, W - 120, H);
-  ctx.closePath();
-  const panelGrad = ctx.createLinearGradient(0, 500, 0, H);
-  panelGrad.addColorStop(0, '#2a3049'); panelGrad.addColorStop(1, '#12172a');
-  ctx.fillStyle = panelGrad; ctx.fill();
-  ctx.strokeStyle = 'rgba(255,190,110,0.5)'; ctx.lineWidth = 3; ctx.stroke();
-  text(ctx, 'K E S T R E L   S K - 7', W / 2, 578, 'bold 19px Georgia, "DejaVu Serif", serif', '#e8d9ae');
+  ctx.lineTo(190, 548);
+  ctx.quadraticCurveTo(CX, 512, W - 190, 548);
+  ctx.lineTo(W - 120, H);
+  ctx.closePath(); ctx.fill();
+  ctx.strokeStyle = PALETTE.panelEdge;
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(190, 548);
+  ctx.quadraticCurveTo(CX, 512, W - 190, 548);
+  ctx.stroke();
+
+  text(ctx, 'KESTREL SK-7', CX, 578, { font: 'bold 17px Georgia', colour: PALETTE.gold, glow: 6 });
   gaugeSet(ctx, game, 640, 46, 148);
+
   // Yoke, turning with the bank.
   ctx.save();
-  ctx.translate(W / 2, 700);
+  ctx.translate(CX, 700);
   ctx.rotate(game.roll * 0.75);
-  ctx.strokeStyle = '#0d101c'; ctx.lineWidth = 13; ctx.lineCap = 'round';
+  ctx.strokeStyle = '#0c0f14';
+  ctx.lineWidth = 13;
   ctx.beginPath();
-  ctx.moveTo(-74, -16); ctx.quadraticCurveTo(-40, 8, 0, 4);
-  ctx.quadraticCurveTo(40, 8, 74, -16);
+  ctx.arc(0, 26, 52, Math.PI * 1.08, Math.PI * 1.92);
   ctx.stroke();
-  ctx.strokeStyle = '#454e6e'; ctx.lineWidth = 5;
-  ctx.beginPath(); ctx.moveTo(0, 4); ctx.lineTo(0, 26); ctx.stroke();
+  ctx.strokeStyle = '#39445a';
+  ctx.lineWidth = 4;
+  ctx.beginPath();
+  ctx.arc(0, 26, 52, Math.PI * 1.08, Math.PI * 1.92);
+  ctx.stroke();
   ctx.restore();
 }
 
-function drawChaseStrip(ctx, game) {
-  panel(ctx, 238, 622, 804, 98, 'rgba(14,20,40,0.78)');
-  gaugeSet(ctx, game, 671, 40, 132);
-  text(ctx, 'THROTTLE', 322, 646, 'bold 12px Verdana, "DejaVu Sans", sans-serif', '#cdbb92');
-  ctx.fillStyle = 'rgba(255,255,255,0.16)';
-  ctx.beginPath(); ctx.roundRect(262, 660, 120, 14, 7); ctx.fill();
-  ctx.fillStyle = PALETTE.amber;
-  ctx.beginPath(); ctx.roundRect(262, 660, 120 * game.throttle, 14, 7); ctx.fill();
-  text(ctx, `G ${game.gForce.toFixed(1)}`, 322, 696, 'bold 16px Verdana, "DejaVu Sans", sans-serif', '#ffe9a8');
-  text(ctx, 'C  COCKPIT', 962, 656, 'bold 14px Verdana, "DejaVu Sans", sans-serif', '#cdbb92');
-  text(ctx, 'M  SOUND', 962, 686, 'bold 14px Verdana, "DejaVu Sans", sans-serif', '#cdbb92');
-}
+// ---------------------------------------------------------------- HUD
 
-function drawHud(ctx, game, cam, project, t) {
-  const hdg = headingDeg(game.yaw);
-  // Heading tape.
-  panel(ctx, 440, 14, 400, 54);
+function drawHeadingTape(ctx, game) {
+  panel(ctx, 440, 14, 400, 54, 12);
+  const hdg = headingDegrees(game.yaw);
   ctx.save();
-  ctx.beginPath(); ctx.roundRect(446, 18, 388, 34, 8); ctx.clip();
+  roundRect(ctx, 448, 18, 384, 46, 9);
+  ctx.clip();
+  const names = { 0: 'N', 90: 'E', 180: 'S', 270: 'W' };
   for (let deg = Math.floor((hdg - 70) / 10) * 10; deg <= hdg + 70; deg += 10) {
-    const x = W / 2 + (deg - hdg) * 3.1;
-    const norm = ((deg % 360) + 360) % 360;
-    ctx.strokeStyle = '#e8dcc0'; ctx.lineWidth = norm % 30 === 0 ? 2.4 : 1.4;
-    ctx.beginPath(); ctx.moveTo(x, 22); ctx.lineTo(x, norm % 30 === 0 ? 36 : 31); ctx.stroke();
-    if (norm % 30 === 0) {
-      const label = { 0: 'N', 90: 'E', 180: 'S', 270: 'W' }[norm] ?? String(norm / 10);
-      text(ctx, label, x, 46, 'bold 14px Verdana, "DejaVu Sans", sans-serif', norm === 0 ? PALETTE.gold : '#e8dcc0');
+    const wrapped = ((deg % 360) + 360) % 360;
+    const x = CX + (deg - hdg) * 3.1;
+    const major = wrapped % 30 === 0;
+    ctx.strokeStyle = major ? '#ffe9b0' : 'rgba(220,232,240,0.6)';
+    ctx.lineWidth = major ? 2.4 : 1.4;
+    ctx.beginPath();
+    ctx.moveTo(x, 22);
+    ctx.lineTo(x, major ? 38 : 32);
+    ctx.stroke();
+    if (major) {
+      text(ctx, names[wrapped] ?? String(wrapped / 10), x, 52, {
+        font: 'bold 14px Verdana', colour: names[wrapped] ? PALETTE.gold : '#dbe7ef',
+      });
     }
   }
   ctx.restore();
-  poly(ctx, [{ x: W / 2 - 9, y: 14 }, { x: W / 2 + 9, y: 14 }, { x: W / 2, y: 27 }], PALETTE.amber);
-  text(ctx, `HDG ${String(Math.round(hdg)).padStart(3, '0')}°`, W / 2, 82,
-    'bold 17px Verdana, "DejaVu Sans", sans-serif', '#ffe9a8');
-  // Altitude and airspeed.
-  panel(ctx, 18, 14, 196, 86);
-  text(ctx, 'ALTITUDE', 116, 34, 'bold 12px Verdana, "DejaVu Sans", sans-serif', '#cdbb92');
-  text(ctx, `${Math.round(feet(game.y))} ft`, 116, 62, 'bold 31px Verdana, "DejaVu Sans", sans-serif', '#ffffff');
-  const aglFt = feet(game.agl);
-  text(ctx, `AGL ${Math.round(aglFt)} ft`, 116, 88, 'bold 14px Verdana, "DejaVu Sans", sans-serif',
-    aglFt < 160 ? '#ff6050' : '#a8e6b0');
-  panel(ctx, W - 214, 14, 196, 86);
-  text(ctx, 'AIRSPEED', W - 116, 34, 'bold 12px Verdana, "DejaVu Sans", sans-serif', '#cdbb92');
-  text(ctx, `${Math.round(knots(game.speed))} kt`, W - 116, 62, 'bold 31px Verdana, "DejaVu Sans", sans-serif',
-    game.stalled ? '#ff6050' : '#ffffff');
-  ctx.fillStyle = 'rgba(255,255,255,0.16)';
-  ctx.beginPath(); ctx.roundRect(W - 184, 84, 136, 9, 4); ctx.fill();
   ctx.fillStyle = PALETTE.amber;
-  ctx.beginPath(); ctx.roundRect(W - 184, 84, 136 * game.throttle, 9, 4); ctx.fill();
-  // Score, rings, clock.
+  ctx.beginPath();
+  ctx.moveTo(CX - 8, 14); ctx.lineTo(CX + 8, 14); ctx.lineTo(CX, 26);
+  ctx.closePath(); ctx.fill();
+  text(ctx, `HDG ${String(Math.round(hdg)).padStart(3, '0')}°`, CX, 84, {
+    font: 'bold 15px Verdana', colour: '#ffe9b0', glow: 5,
+  });
+}
+
+function drawHud(ctx, cam, game, t) {
+  drawHeadingTape(ctx, game);
+  const ft = feet(game.y);
+  const aglFt = feet(game.y - Math.max(terrainHeight(game.x, game.z), 0));
+  const kt = knots(game.speed);
+
+  panel(ctx, 18, 14, 196, 86);
+  text(ctx, 'ALTITUDE', 116, 36, { font: 'bold 12px Verdana', colour: '#cfe3ee' });
+  text(ctx, `${Math.round(ft)} ft`, 116, 62, { font: 'bold 30px Verdana', colour: '#ffffff' });
+  text(ctx, `AGL ${Math.max(0, Math.round(aglFt))} ft`, 116, 86, {
+    font: 'bold 14px Verdana', colour: aglFt < 160 ? '#ff6a5e' : '#9fd8a8',
+  });
+
+  panel(ctx, W - 214, 14, 196, 86);
+  text(ctx, 'AIRSPEED', W - 116, 36, { font: 'bold 12px Verdana', colour: '#cfe3ee' });
+  text(ctx, `${Math.round(kt)} kt`, W - 116, 62, {
+    font: 'bold 30px Verdana', colour: game.stalled ? '#ff6a5e' : '#ffffff',
+  });
+  roundRect(ctx, W - 190, 80, 148, 10, 5);
+  ctx.fillStyle = 'rgba(255,255,255,0.16)';
+  ctx.fill();
+  roundRect(ctx, W - 190, 80, 148 * game.throttle, 10, 5);
+  ctx.fillStyle = PALETTE.amber;
+  ctx.fill();
+
   panel(ctx, 18, 112, 196, 104);
-  text(ctx, 'SCORE', 42, 132, 'bold 12px Verdana, "DejaVu Sans", sans-serif', '#cdbb92', 'left');
-  text(ctx, String(game.score), 42, 160, 'bold 32px Verdana, "DejaVu Sans", sans-serif', PALETTE.gold, 'left');
-  text(ctx, `RINGS ${game.ringsFlown}/12`, 42, 190, 'bold 15px Verdana, "DejaVu Sans", sans-serif', '#ffffff', 'left');
-  text(ctx, `⏱ ${formatClock(game.timeLeft)}`, 192, 132, 'bold 17px Verdana, "DejaVu Sans", sans-serif',
-    game.timeLeft < 30 ? '#ff6050' : '#ffe9a8', 'right');
+  text(ctx, 'SCORE', 66, 134, { font: 'bold 12px Verdana', colour: '#cfe3ee', align: 'left' });
+  text(ctx, `⏱ ${formatClock(game.timeLeft)}`, 196, 134, {
+    font: 'bold 16px Verdana', colour: game.timeLeft < 30 ? '#ff6a5e' : '#ffe9b0', align: 'right',
+  });
+  text(ctx, String(game.score), 36, 166, {
+    font: 'bold 32px Verdana', colour: PALETTE.gold, align: 'left', glow: 6,
+  });
+  text(ctx, `RINGS ${game.ringsFlown}/12`, 36, 196, {
+    font: 'bold 14px Verdana', colour: '#dbe7ef', align: 'left',
+  });
   for (let i = 0; i < 12; i++) {
-    const x = 42 + i * 14.5, y = 206;
-    ctx.beginPath(); ctx.arc(x, y, 5.2, 0, Math.PI * 2);
-    if (game.ringsDone[i]) { ctx.fillStyle = PALETTE.green; ctx.fill(); }
-    else {
-      ctx.strokeStyle = i === game.nextRing ? PALETTE.gold : 'rgba(255,255,255,0.45)';
-      ctx.lineWidth = 2; ctx.stroke();
-    }
+    const dx = 128 + (i % 6) * 15;
+    const dy = 188 + Math.floor(i / 6) * 15;
+    ctx.fillStyle = game.ringsDone[i] ? PALETTE.green
+      : i === game.nextRing ? PALETTE.gold : 'rgba(255,255,255,0.28)';
+    ctx.beginPath(); ctx.arc(dx, dy, 5, 0, Math.PI * 2); ctx.fill();
   }
-  // Next-ring edge arrow when it is off screen.
-  if (game.nextRing < RINGS.length && game.phase === 'flying') {
-    const ring = RINGS[game.nextRing];
-    const p = project(ring.x, ring.y, ring.z);
-    const off = !p || p.x < 60 || p.x > W - 60 || p.y < 130 || p.y > H - 140;
-    if (off) {
-      const bearing = Math.atan2(ring.x - game.x, ring.z - game.z);
-      let rel = bearing - game.yaw;
-      while (rel > Math.PI) rel -= Math.PI * 2;
-      while (rel < -Math.PI) rel += Math.PI * 2;
-      const ax = clamp(W / 2 + Math.sin(rel) * 520, 70, W - 70);
-      const ay = clamp(H / 2 - (ring.y - game.y) * 0.8, 150, H - 170);
+
+  if (game.courseComplete && game.phase === 'flying') {
+    panel(ctx, W - 276, 112, 258, 62);
+    text(ctx, 'LAND ON RWY 36', W - 147, 134, { font: 'bold 17px Verdana', colour: PALETTE.gold });
+    text(ctx, 'slow · level · gentle', W - 147, 158, { font: '13px Verdana', colour: '#dbe7ef' });
+  }
+
+  // Arrow marker toward the next ring, clamped to the screen edges.
+  const ring = RINGS[game.nextRing];
+  if (ring && game.phase === 'flying') {
+    const p = project(cam, ring.x, ring.y, ring.z);
+    const behind = !p;
+    let mx = p ? p.x : CX;
+    let my = p ? p.y : 140;
+    const offscreen = behind || mx < 40 || mx > W - 40 || my < 110 || my > H - 150;
+    if (offscreen) {
+      const angle = Math.atan2(my - CY, mx - CX);
+      mx = clamp(mx, 52, W - 52);
+      my = clamp(my, 122, H - 162);
       ctx.save();
-      ctx.translate(ax, ay);
-      ctx.rotate(clamp(rel, -1.4, 1.4));
+      ctx.translate(mx, my);
+      ctx.rotate(behind ? Math.PI / 2 : angle);
       ctx.fillStyle = PALETTE.gold;
-      ctx.shadowColor = PALETTE.gold; ctx.shadowBlur = 12;
-      poly(ctx, [{ x: 0, y: -20 }, { x: 13, y: 12 }, { x: 0, y: 4 }, { x: -13, y: 12 }], PALETTE.gold);
+      ctx.shadowColor = PALETTE.gold;
+      ctx.shadowBlur = 12;
+      ctx.beginPath();
+      ctx.moveTo(18, 0); ctx.lineTo(-10, -11); ctx.lineTo(-4, 0); ctx.lineTo(-10, 11);
+      ctx.closePath(); ctx.fill();
       ctx.restore();
     }
-  } else if (game.phase === 'flying') {
-    panel(ctx, W - 268, 112, 250, 66, 'rgba(20,60,36,0.78)', PALETTE.green);
-    text(ctx, 'LAND ON RWY 36', W - 143, 134, 'bold 19px Verdana, "DejaVu Sans", sans-serif', '#c9ffd8');
-    text(ctx, 'slow · level · gentle', W - 143, 158, '14px Verdana, "DejaVu Sans", sans-serif', '#eaffef');
   }
-  if (game.message && game.elapsed < game.messageUntil) {
-    ctx.font = 'bold 19px Verdana, "DejaVu Sans", sans-serif';
-    const w = ctx.measureText(game.message).width + 44;
-    panel(ctx, W / 2 - w / 2, 94, w, 36, 'rgba(16,22,42,0.66)');
-    text(ctx, game.message, W / 2, 113, 'bold 19px Verdana, "DejaVu Sans", sans-serif', '#fff3d0');
+
+  if (game.message && game.elapsed < game.messageUntil && game.phase === 'flying') {
+    ctx.font = 'bold 19px Verdana';
+    const wMsg = ctx.measureText(game.message).width + 44;
+    panel(ctx, CX - wMsg / 2, 104, wMsg, 42, 21);
+    text(ctx, game.message, CX, 125, { font: 'bold 19px Verdana', colour: '#fff3d6' });
   }
-  if (game.stalled && game.phase === 'flying' && Math.sin(t * 8) > -0.2) {
-    panel(ctx, W / 2 - 150, 176, 300, 40, 'rgba(120,18,18,0.82)', '#ff6050');
-    text(ctx, '⚠ STALL — NOSE DOWN', W / 2, 197, 'bold 20px Verdana, "DejaVu Sans", sans-serif', '#ffe2dc');
+
+  if (game.stalled && game.phase === 'flying' && Math.sin(t * 9) > -0.2) {
+    text(ctx, '⚠ STALL ⚠', CX, 196, {
+      font: 'bold 34px Verdana', colour: '#ff5040', glow: 16,
+    });
   }
-  if (game.camera === 'chase') {
-    text(ctx, '←→ roll · ↑↓ pitch', 18, 600, '13px Verdana, "DejaVu Sans", sans-serif', 'rgba(255,243,208,0.85)', 'left');
-    text(ctx, 'Shift/Ctrl throttle · Space boost', W - 18, 600,
-      '13px Verdana, "DejaVu Sans", sans-serif', 'rgba(255,243,208,0.85)', 'right');
+
+  if (game.camera === 'chase' && game.phase === 'flying') {
+    text(ctx, '←→ bank · ↑↓ pitch · Shift/Ctrl throttle · Space boost', 18, H - 18, {
+      font: '12px Verdana', colour: 'rgba(255,243,214,0.85)', align: 'left',
+    });
+    text(ctx, 'C cockpit · P pause · R restart · M mute', W - 18, H - 18, {
+      font: '12px Verdana', colour: 'rgba(255,243,214,0.85)', align: 'right',
+    });
   }
 }
 
-function drawButton(ctx, b, label) {
-  const grad = ctx.createLinearGradient(0, b.y, 0, b.y + b.h);
-  grad.addColorStop(0, '#ffb347'); grad.addColorStop(1, '#e86a2f');
-  ctx.beginPath(); ctx.roundRect(b.x, b.y, b.w, b.h, 16);
-  ctx.fillStyle = grad; ctx.fill();
-  ctx.strokeStyle = '#ffe9a8'; ctx.lineWidth = 2.5; ctx.stroke();
-  text(ctx, label, b.x + b.w / 2, b.y + b.h / 2 + 1, 'bold 25px Verdana, "DejaVu Sans", sans-serif', '#40200a');
+// ---------------------------------------------------------------- overlays
+
+function drawButton(ctx, button, label) {
+  const grad = ctx.createLinearGradient(0, button.y, 0, button.y + button.h);
+  grad.addColorStop(0, '#ffb347');
+  grad.addColorStop(1, '#e86a2a');
+  roundRect(ctx, button.x, button.y, button.w, button.h, 14);
+  ctx.fillStyle = grad;
+  ctx.shadowColor = 'rgba(232,106,42,0.65)';
+  ctx.shadowBlur = 22;
+  ctx.fill();
+  ctx.shadowBlur = 0;
+  ctx.strokeStyle = 'rgba(255,240,210,0.9)';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  text(ctx, label, button.x + button.w / 2, button.y + button.h / 2 + 1, {
+    font: 'bold 24px Verdana', colour: '#fff8ec',
+  });
 }
 
-function drawTitle(ctx, game) {
-  text(ctx, '✦ TWELVE RINGS · ONE SUNSET · ONE RUNWAY ✦', W / 2, 74,
-    'bold 19px Verdana, "DejaVu Sans", sans-serif', '#ffe9a8');
-  ctx.save();
-  ctx.shadowColor = 'rgba(255,150,60,0.9)'; ctx.shadowBlur = 26;
-  text(ctx, 'GOLDEN CANYON', W / 2, 158, 'bold 92px Georgia, "DejaVu Serif", serif', '#fff3d0');
-  ctx.restore();
-  text(ctx, 'R U N', W / 2, 212, 'bold 44px Georgia, "DejaVu Serif", serif', PALETTE.amber);
-  panel(ctx, 330, 238, 620, 118, 'rgba(16,22,42,0.62)');
-  text(ctx, 'Fly the Kestrel SK-7 down the red-rock canyon at golden hour.', W / 2, 272,
-    '19px Verdana, "DejaVu Sans", sans-serif', '#fff6e0');
-  text(ctx, 'Thread all twelve glowing rings in order — gold is next.', W / 2, 302,
-    '19px Verdana, "DejaVu Sans", sans-serif', '#fff6e0');
-  text(ctx, 'Then land on runway 36 before the four-minute light runs out.', W / 2, 332,
-    '19px Verdana, "DejaVu Sans", sans-serif', '#fff6e0');
-  panel(ctx, 250, 486, 780, 88, 'rgba(16,22,42,0.62)');
-  text(ctx, '←→ / A D roll      ↑↓ / W S pitch      Shift / Ctrl throttle      Space boost',
-    W / 2, 516, 'bold 17px Verdana, "DejaVu Sans", sans-serif', '#ffe9a8');
-  text(ctx, 'C cockpit · P pause · R restart · M sound · mouse steers, hold to boost',
-    W / 2, 548, '16px Verdana, "DejaVu Sans", sans-serif', '#e8dcc0');
+function drawTitle(ctx) {
+  text(ctx, '✦ TWELVE RINGS · ONE SUNSET · ONE RUNWAY ✦', CX, 74, {
+    font: 'bold 17px Verdana', colour: '#ffe9b0', glow: 8,
+  });
+  text(ctx, 'GOLDEN CANYON', CX, 158, {
+    font: 'bold 92px Georgia', colour: '#fff3d6', glow: 26,
+  });
+  text(ctx, 'R U N', CX, 212, { font: 'bold 44px Georgia', colour: PALETTE.amber, glow: 14 });
+
+  panel(ctx, 330, 238, 620, 118, 16);
+  text(ctx, 'Fly the Kestrel SK-7 down the canyon at golden hour.', CX, 272, {
+    font: '18px Verdana', colour: '#f4ead6',
+  });
+  text(ctx, 'Thread all twelve glowing rings in order, then land', CX, 300, {
+    font: '18px Verdana', colour: '#f4ead6',
+  });
+  text(ctx, 'on runway 36 before the four-minute light runs out.', CX, 328, {
+    font: '18px Verdana', colour: '#f4ead6',
+  });
+
+  panel(ctx, 250, 486, 780, 88, 16);
+  text(ctx, '← → / A D bank      ↑ ↓ / W S pitch      Shift / Ctrl throttle      Space boost', CX, 516, {
+    font: 'bold 16px Verdana', colour: '#dbe7ef',
+  });
+  text(ctx, 'C cockpit view      P pause      R restart      M mute      or steer with the mouse', CX, 546, {
+    font: '16px Verdana', colour: '#dbe7ef',
+  });
+
   drawButton(ctx, TITLE_BUTTON, '✈  TAKE OFF');
 }
 
 function drawEnd(ctx, game) {
   const won = game.phase === 'landed';
-  ctx.fillStyle = won ? 'rgba(10,40,24,0.42)' : 'rgba(50,10,14,0.48)';
+  ctx.fillStyle = won ? 'rgba(16,52,34,0.42)' : 'rgba(64,18,16,0.46)';
   ctx.fillRect(0, 0, W, H);
-  panel(ctx, 400, 104, 480, 452, 'rgba(14,20,40,0.88)', won ? PALETTE.gold : '#ff8060');
-  ctx.save();
-  if (won) { ctx.shadowColor = 'rgba(255,190,60,0.85)'; ctx.shadowBlur = 18; }
-  text(ctx, won ? `★ ${game.endTitle} ★` : game.endTitle, W / 2, 158,
-    'bold 33px Georgia, "DejaVu Serif", serif', won ? PALETTE.gold : '#ff9a80');
-  ctx.restore();
-  text(ctx, game.endReason, W / 2, 200, '16px Verdana, "DejaVu Sans", sans-serif', '#f2e8d2');
+  panel(ctx, 400, 104, 480, 452, 20);
+  text(ctx, won ? `★ ${game.endTitle} ★` : game.endTitle, CX, 168, {
+    font: 'bold 33px Georgia', colour: won ? PALETTE.gold : '#ff7a6a', glow: 14,
+  });
+  text(ctx, game.endReason, CX, 212, { font: '16px Verdana', colour: '#f4ead6' });
+
   const rows = [
     ['Rings flown', `${game.ringsFlown} / 12`],
     ['Time remaining', formatClock(game.timeLeft)],
@@ -779,37 +1002,52 @@ function drawEnd(ctx, game) {
   ];
   rows.forEach(([label, value], i) => {
     const y = 262 + i * 40;
-    text(ctx, label, 612, y, '17px Verdana, "DejaVu Sans", sans-serif', '#cdbb92', 'right');
-    text(ctx, value, 636, y, 'bold 21px Verdana, "DejaVu Sans", sans-serif', '#ffffff', 'left');
+    text(ctx, label, 612, y, { font: '16px Verdana', colour: '#cfe3ee', align: 'right' });
+    text(ctx, value, 636, y, {
+      font: 'bold 19px Verdana', colour: i === 3 ? PALETTE.gold : '#ffffff', align: 'left',
+    });
   });
-  text(ctx, won ? 'The tower kettle is already on.' : 'The canyon keeps its sunset. Try again.',
-    W / 2, 448, 'italic 16px Georgia, "DejaVu Serif", serif', '#e8dcc0');
-  drawButton(ctx, END_BUTTON, '↻  FLY AGAIN');
+  text(ctx, won
+    ? 'The village lights come on below. Tea, then bed.'
+    : 'The canyon keeps the sunset. You keep the lesson.', CX, 448, {
+    font: 'italic 16px Georgia', colour: '#ffe9b0',
+  });
+  drawButton(ctx, END_BUTTON, 'FLY AGAIN');
 }
 
-export function render(ctx, game, t) {
-  const cam = cameraBasis(game);
-  const project = projector(cam);
-  drawSky(ctx, game, cam, project, t);
-  drawTerrain(ctx, game, cam, project);
-  drawRunway(ctx, game, cam, project, t);
-  drawDressing(ctx, game, cam, project);
-  drawRings(ctx, game, cam, project, t);
-  if (game.camera === 'cockpit' && game.phase !== 'title') drawCockpit(ctx, game, t);
-  else drawAircraft(ctx, game, t);
-  if (game.phase === 'flying' || game.phase === 'paused') {
-    if (game.camera === 'chase') drawChaseStrip(ctx, game);
-    drawHud(ctx, game, cam, project, t);
+function drawPause(ctx) {
+  ctx.fillStyle = 'rgba(10,14,24,0.5)';
+  ctx.fillRect(0, 0, W, H);
+  text(ctx, 'PAUSED', CX, CY - 20, { font: 'bold 54px Georgia', colour: '#fff3d6', glow: 18 });
+  text(ctx, 'Press P or Esc to keep flying', CX, CY + 34, {
+    font: '17px Verdana', colour: '#dbe7ef',
+  });
+}
+
+// ---------------------------------------------------------------- scene
+
+export function drawScene(ctx, game, t) {
+  const cam = makeCamera(game);
+  drawSky(ctx, cam, game, t);
+  drawTerrain(ctx, cam);
+  drawRunway(ctx, cam, t);
+  drawDressing(ctx, cam);
+  drawRings(ctx, cam, game, t);
+
+  if (game.camera === 'cockpit' && game.phase !== 'title') {
+    drawCockpit(ctx, game, t);
+  } else {
+    drawAircraft(ctx, game, t);
+    if (game.phase === 'flying' || game.phase === 'paused') drawInstrumentStrip(ctx, game);
   }
-  if (game.phase === 'title') drawTitle(ctx, game);
-  if (game.phase === 'landed' || game.phase === 'crashed' || game.phase === 'timeout') {
+
+  if (game.phase === 'title') {
+    drawTitle(ctx);
+  } else if (game.phase === 'landed' || game.phase === 'crashed' || game.phase === 'timeout') {
+    drawHud(ctx, cam, game, t);
     drawEnd(ctx, game);
-  }
-  if (game.phase === 'paused') {
-    ctx.fillStyle = 'rgba(10,14,30,0.45)';
-    ctx.fillRect(0, 0, W, H);
-    text(ctx, 'PAUSED', W / 2, H / 2 - 16, 'bold 54px Georgia, "DejaVu Serif", serif', '#fff3d0');
-    text(ctx, 'P or Esc to resume · R to restart', W / 2, H / 2 + 34,
-      '17px Verdana, "DejaVu Sans", sans-serif', '#e8dcc0');
+  } else {
+    drawHud(ctx, cam, game, t);
+    if (game.phase === 'paused') drawPause(ctx);
   }
 }

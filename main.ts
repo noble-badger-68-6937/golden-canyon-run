@@ -1,13 +1,11 @@
-// Golden Canyon Run — a sunset ring-course flight game for make.fun
-// "Make the best flight game" (best-flight-game-20261219-1200). You fly the
-// Kestrel SK-7 down a terraced red-rock canyon at golden hour, through
-// twelve glowing rings, then land on runway 36 before the light runs out.
-// The game is this directory's game/ folder: plain static files a desktop
-// browser loads offline (game/index.html and its ES modules, procedural
-// canvas art and WebAudio sound, no library and no network request). This
-// program hands it in: it copies game/ and screenshots/ from beside this
-// file to /output and writes /output/dossier.json, the summary the judge
-// reads, with the vendored make.fun library.
+// Golden Canyon Run, an entry for the make.fun "Make the best flight game" bounty
+// (best-flight-game-20261219-1200), Node 22, standard library only: the game is this directory's
+// game/ folder, plain static files a desktop browser loads offline (game/index.html and its ES
+// modules, no library and no network request), and the program hands it in. It copies game/ and
+// screenshots/ from beside this file to /output and writes /output/dossier.json, the summary the
+// judge reads, with the vendored make.fun library. The game: fly the Kestrel SK-7 through twelve
+// glowing rings down a sunset canyon, then land on runway 36 before the light runs out — chase and
+// cockpit views, lit gauges, procedural terrain and WebAudio sound, all generated in code.
 //
 // Serve it locally with `node serve.ts`, then open http://localhost:8080.
 // Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
