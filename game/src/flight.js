@@ -1,26 +1,27 @@
-// Flight model and game rules for Golden Canyon Run: a forgiving arcade
-// aeroplane (bank to turn, pitch to climb, throttle against drag and
-// gravity), twelve scoring rings, a timed course and a judged landing.
-import { RINGS, RUNWAY, START, LIMITS, SCORE, TIME_LIMIT, RING_RADIUS, clamp } from './config.js';
+// Flight model and course rules for Golden Canyon Run.
+// Phases: title -> flying -> paused / landed / crashed / timeout.
+// Sound is decoupled: update() pushes named events, main drains them.
+import { LIMITS, RINGS, RUNWAY, SCORE, START, clamp } from './config.js';
 import { terrainHeight } from './world.js';
 
 export class FlightGame {
   constructor() { this.reset(); }
 
   reset() {
-    this.phase = 'title';            // title | flying | paused | landed | crashed | timeout
-    this.pos = { x: START.x, y: START.y, z: START.z };
+    this.phase = 'title';
+    this.camera = 'chase';
+    this.x = START.x; this.y = START.y; this.z = START.z;
     this.yaw = START.yaw; this.pitch = START.pitch; this.roll = 0;
-    this.speed = START.speed; this.throttle = 0.62;
-    this.verticalSpeed = 0; this.gForce = 1;
+    this.speed = START.speed; this.throttle = START.throttle;
+    this.verticalSpeed = 0; this.gForce = 1; this.stalled = false;
+    this.score = 0; this.nextRing = 0;
     this.ringsDone = RINGS.map(() => false);
-    this.nextRing = 0; this.score = 0; this.timeLeft = TIME_LIMIT;
-    this.elapsed = 0; this.message = ''; this.messageT = 0;
+    this.timeLeft = LIMITS.time; this.elapsed = 0;
+    this.message = ''; this.messageUntil = 0;
     this.endTitle = ''; this.endReason = ''; this.landingGrade = '';
-    this.camera = 'chase';           // chase | cockpit
-    this.events = [];                // drained by main.js for sound
-    this.prevZ = this.pos.z;
-    this.stallWarned = false;
+    this.events = []; this.prevRingZ = null; this.stallWarned = false;
+    this.demoTime = 0;
+    return this;
   }
 
   start() {
@@ -28,121 +29,137 @@ export class FlightGame {
     this.reset();
     this.camera = camera;
     this.phase = 'flying';
-    this.say('Fly the twelve golden rings, then land on runway 36');
+    this.say('Through the gold rings — twelve before dark', 4);
     this.events.push('takeoff');
+    return this;
   }
 
-  say(text) { this.message = text; this.messageT = 4.2; }
-  get ringsCleared() { return this.ringsDone.filter(Boolean).length; }
-  get altitudeAgl() { return this.pos.y - Math.max(0, terrainHeight(this.pos.x, this.pos.z)); }
-  get stalled() { return this.speed < LIMITS.stallSpeed && this.phase === 'flying'; }
+  pose(x, y, z, yaw, pitch, roll) {
+    this.x = x; this.y = y; this.z = z;
+    this.yaw = yaw; this.pitch = pitch; this.roll = roll;
+    this.prevRingZ = null;
+    return this;
+  }
 
-  // input: {pitch:-1..1 (1 = climb), roll:-1..1, throttleDelta:-1..1, boost}
+  say(text, seconds = 3) {
+    this.message = text;
+    this.messageUntil = this.elapsed + seconds;
+  }
+
+  get ringsFlown() { return this.ringsDone.filter(Boolean).length; }
+  get groundHeight() { return Math.max(terrainHeight(this.x, this.z), 0); }
+  get agl() { return this.y - this.groundHeight; }
+
+  // input: { pitch -1..1 climb, roll -1..1, throttleDelta, boost }
   update(dt, input = {}) {
-    if (this.phase !== 'flying') return;
     dt = Math.min(dt, 0.05);
+    if (this.phase === 'title') {
+      this.demoTime += dt;
+      this.yaw = Math.sin(this.demoTime * 0.22) * 0.10 - 0.02;
+      this.roll = Math.sin(this.demoTime * 0.31) * 0.16;
+      this.pitch = 0.01 + Math.sin(this.demoTime * 0.4) * 0.02;
+      return;
+    }
+    if (this.phase !== 'flying') return;
     this.elapsed += dt;
     this.timeLeft -= dt;
-    if (this.messageT > 0) this.messageT -= dt;
-    if (this.timeLeft <= 0) return this.finish('timeout', 'OUT OF TIME',
-      'The light faded over the canyon before you got home.');
-
-    // Controls ease toward the pilot's demand; the aeroplane answers with
-    // a little inertia so banking feels like flying, not sliding.
-    const wantRoll = clamp(input.roll || 0, -1, 1) * LIMITS.maxRoll;
-    this.roll += clamp(wantRoll - this.roll, -2.4 * dt, 2.4 * dt);
-    const pitchRate = clamp(input.pitch || 0, -1, 1) * 0.85;
-    this.pitch = clamp(this.pitch + pitchRate * dt - this.pitch * 0.22 * dt,
+    if (this.timeLeft <= 0) {
+      this.timeLeft = 0;
+      return this.finish('timeout', 'OUT OF LIGHT', 'The sun set over the canyon.');
+    }
+    const pitchIn = clamp(input.pitch || 0, -1, 1);
+    const rollIn = clamp(input.roll || 0, -1, 1);
+    const targetRoll = rollIn * LIMITS.maxRoll;
+    const rollStep = 2.4 * dt;
+    this.roll += clamp(targetRoll - this.roll, -rollStep, rollStep);
+    this.pitch = clamp(
+      this.pitch + pitchIn * 0.85 * dt - this.pitch * 0.22 * dt,
       -LIMITS.maxPitch, LIMITS.maxPitch);
-    this.throttle = clamp(this.throttle + (input.throttleDelta || 0) * 0.55 * dt, 0, 1);
-
-    // Banked lift turns the nose; a stalled wing stops answering.
+    this.throttle = clamp(this.throttle + clamp(input.throttleDelta || 0, -1, 1) * 0.55 * dt, 0, 1);
     const authority = clamp((this.speed - 18) / 26, 0.15, 1);
     this.yaw += Math.sin(this.roll) * 0.62 * authority * dt;
     this.gForce = 1 / Math.max(0.35, Math.cos(this.roll));
-
-    // Thrust against drag, gravity along the flight path, boost on top.
     const thrust = this.throttle * 26 + (input.boost ? 13 : 0);
     const drag = 0.0042 * this.speed * this.speed + Math.abs(this.roll) * 2.2;
-    this.speed = clamp(this.speed + (thrust - drag - Math.sin(this.pitch) * 17) * dt,
-      LIMITS.minSpeed * 0.55, LIMITS.maxSpeed);
+    this.speed = clamp(
+      this.speed + (thrust - drag - Math.sin(this.pitch) * 17) * dt,
+      LIMITS.minSpeed, LIMITS.maxSpeed);
+    this.stalled = this.speed < LIMITS.stallSpeed;
     if (this.stalled) {
-      this.pitch = clamp(this.pitch - 0.55 * dt, -LIMITS.maxPitch, LIMITS.maxPitch);
+      this.pitch -= 0.55 * dt;
       if (!this.stallWarned) { this.events.push('stall'); this.stallWarned = true; }
-    } else this.stallWarned = false;
-
-    this.prevZ = this.pos.z;
-    const cp = Math.cos(this.pitch);
-    this.pos.x += Math.sin(this.yaw) * cp * this.speed * dt;
-    this.pos.z += Math.cos(this.yaw) * cp * this.speed * dt;
+    } else if (this.speed > LIMITS.stallSpeed + 4) this.stallWarned = false;
+    const cosPitch = Math.cos(this.pitch);
     this.verticalSpeed = Math.sin(this.pitch) * this.speed
-      - (this.stalled ? 7 : 0) + (1 - cp) * -2;
-    this.pos.y += this.verticalSpeed * dt;
-    if (this.pos.y > LIMITS.ceiling) { this.pos.y = LIMITS.ceiling; this.pitch = Math.min(this.pitch, 0); }
-
+      - (this.stalled ? 7 : 0) - (1 - cosPitch) * 2;
+    this.x += Math.sin(this.yaw) * cosPitch * this.speed * dt;
+    this.z += Math.cos(this.yaw) * cosPitch * this.speed * dt;
+    this.y = Math.min(this.y + this.verticalSpeed * dt, LIMITS.ceiling);
     this.checkRing();
-    this.checkGround();
+    if (this.phase === 'flying') this.checkGround();
   }
 
   checkRing() {
-    const i = this.nextRing;
-    if (i >= RINGS.length) return;
-    const ring = RINGS[i];
-    // Crossing the ring's plane this step? Then judge the offset.
-    if ((this.prevZ - ring.z) * (this.pos.z - ring.z) > 0) return;
-    if (Math.abs(this.pos.z - ring.z) > 60) return;
-    const dx = this.pos.x - ring.x, dy = this.pos.y - ring.y;
-    const off = Math.hypot(dx, dy);
-    if (off <= RING_RADIUS) {
-      const bonus = Math.round(SCORE.centreBonus * (1 - off / RING_RADIUS));
-      this.score += SCORE.ring + bonus;
-      this.ringsDone[i] = true;
-      this.nextRing += 1;
-      this.events.push(bonus > 380 ? 'ringPerfect' : 'ring');
-      this.say(bonus > 380 ? `Dead centre! +${SCORE.ring + bonus}`
-        : `Ring ${i + 1} of 12  +${SCORE.ring + bonus}`);
-      if (this.nextRing >= RINGS.length) {
-        this.say('Course complete — bring her home to runway 36');
-        this.events.push('courseDone');
+    if (this.nextRing >= RINGS.length) return;
+    const ring = RINGS[this.nextRing];
+    const relZ = this.z - ring.z;
+    if (this.prevRingZ === null) { this.prevRingZ = relZ; return; }
+    const crossed = (this.prevRingZ < 0 && relZ >= 0) || (this.prevRingZ > 0 && relZ <= 0);
+    if (crossed && Math.abs(relZ - this.prevRingZ) <= 60) {
+      const offset = Math.hypot(this.x - ring.x, this.y - ring.y);
+      if (offset <= ring.radius) {
+        const bonus = Math.round(SCORE.ringBonus * (1 - offset / ring.radius));
+        const gained = SCORE.ringBase + bonus;
+        this.score += gained;
+        this.ringsDone[this.nextRing] = true;
+        const flown = this.nextRing + 1;
+        this.nextRing++;
+        this.prevRingZ = null;
+        this.events.push(bonus > SCORE.perfectBonus ? 'ringPerfect' : 'ring');
+        if (this.nextRing >= RINGS.length) {
+          this.say('Course complete — bring her home to runway 36', 6);
+          this.events.push('courseDone');
+        } else this.say(`Ring ${flown} of 12 +${gained}`, 3);
+        return;
       }
-    } else if (off <= RING_RADIUS * 2.6) {
-      this.say('Missed the ring — circle back and thread it');
-      this.events.push('miss');
-      // Push the plane back before the ring plane so a retry is possible:
-      // the next crossing is judged again, no score lost.
-      this.prevZ = ring.z - Math.sign(this.pos.z - ring.z || 1) * 4;
+      if (offset <= ring.radius * 2.6) {
+        this.say(`Missed ring ${this.nextRing + 1} — circle back`, 3);
+        this.events.push('miss');
+        this.prevRingZ = -relZ || -1; // re-arm so a retry crossing counts
+        return;
+      }
     }
+    this.prevRingZ = relZ;
   }
 
   checkGround() {
-    const ground = terrainHeight(this.pos.x, this.pos.z);
-    const surface = Math.max(ground, 0);
-    if (this.pos.y > surface + 2.2) return;
-    const onRunway = Math.abs(this.pos.x - RUNWAY.x) <= RUNWAY.halfWidth
-      && this.pos.z >= RUNWAY.z0 && this.pos.z <= RUNWAY.z1;
-    const gentle = this.verticalSpeed > -6.5 && Math.abs(this.roll) < 0.38
-      && this.speed < 78 && this.pitch > -0.22;
+    const h = terrainHeight(this.x, this.z);
+    if (this.y > Math.max(h, 0) + 2.2) return;
+    const onRunway = Math.abs(this.x - RUNWAY.x) <= RUNWAY.halfWidth
+      && this.z >= RUNWAY.z0 && this.z <= RUNWAY.z1;
+    const gentle = this.verticalSpeed > LIMITS.landSink
+      && Math.abs(this.roll) < LIMITS.landRoll
+      && this.speed < LIMITS.landSpeed && this.pitch > LIMITS.landPitch;
     if (onRunway && gentle) return this.land();
-    if (ground < 1.2) return this.finish('crashed', 'DITCHED IN THE SEA',
-      'The Kestrel floats, briefly, off the canyon coast.');
-    if (onRunway) return this.finish('crashed', 'HARD ARRIVAL',
-      'Too fast, too steep or too banked for runway 36.');
-    return this.finish('crashed', 'INTO THE CANYON WALL',
-      'The terraced rock of Golden Canyon claims another wing.');
+    if (h < 1.2) return this.finish('crashed', 'DITCHED IN THE SEA', 'The Kestrel floats, briefly, off the village shore.');
+    if (onRunway) return this.finish('crashed', 'HARD ARRIVAL', 'Runway 36 deserved a gentler hello.');
+    return this.finish('crashed', 'INTO THE CANYON WALL', 'Red rock wins every argument.');
   }
 
   land() {
-    this.pos.y = RUNWAY.elev + 2.2;
-    const complete = this.nextRing >= RINGS.length;
     const smoothness = clamp(1 - Math.abs(this.verticalSpeed) / 6.5, 0, 1);
-    this.landingGrade = smoothness > 0.78 ? 'GREASED IT' : smoothness > 0.45 ? 'SMOOTH' : 'FIRM BUT FAIR';
-    this.score += complete
-      ? SCORE.landing + Math.round(SCORE.smoothBonus * smoothness)
-        + Math.round(Math.max(0, this.timeLeft) * SCORE.perSecondLeft)
-      : SCORE.earlyLanding;
-    this.finish('landed', complete ? 'HOME BEFORE DARK' : 'LANDED EARLY',
-      complete ? `${this.landingGrade} — twelve rings and a sunset landing.`
-        : `Down safely with ${this.ringsCleared} of 12 rings flown.`);
+    this.landingGrade = smoothness > 0.78 ? 'GREASED IT'
+      : smoothness > 0.45 ? 'SMOOTH' : 'FIRM BUT FAIR';
+    this.y = RUNWAY.elev + 2.2;
+    this.pitch = 0; this.roll = 0;
+    if (this.nextRing >= RINGS.length) {
+      this.score += SCORE.courseLanding + Math.round(SCORE.smoothBonus * smoothness)
+        + SCORE.perSecondLeft * Math.floor(this.timeLeft);
+      this.finish('landed', 'HOME BEFORE DARK', `${this.landingGrade} — twelve rings and tea at the tower.`);
+    } else {
+      this.score += SCORE.earlyLanding;
+      this.finish('landed', 'LANDED EARLY', `${this.landingGrade} — but ${RINGS.length - this.ringsFlown} rings still glow out there.`);
+    }
     this.events.push('landed');
   }
 
@@ -153,36 +170,36 @@ export class FlightGame {
     if (phase === 'crashed' || phase === 'timeout') this.events.push('crash');
   }
 
-  // Frozen compositions for the entry screenshots (?shot=...). Each one is
-  // a real state of this same simulation, posed for the camera.
-  demo(shot) {
+  // Frozen poses for the entry screenshots (?shot=…), t = 3.25 s.
+  demo(name) {
     this.reset();
-    if (shot === 'title') { this.phase = 'title'; this.pose(150, 305, -330, -0.10, -0.01, -0.14); }
-    if (shot === 'flight') {
-      this.phase = 'flying'; this.pose(-58, 240, 30, -0.14, 0.04, -0.26);
-      this.ringsDone[0] = true; this.nextRing = 1; this.score = 940;
-      this.timeLeft = 213; this.speed = 58; this.throttle = 0.68;
-      this.say('Ring 1 of 12  +940');
-    }
-    if (shot === 'cockpit') {
+    this.elapsed = 3.25; this.demoTime = 3.25;
+    if (name === 'flight') {
+      this.phase = 'flying';
+      this.pose(-58, 240, 30, -0.14, 0.04, -0.26);
+      this.ringsDone[0] = true; this.nextRing = 1;
+      this.score = 940; this.timeLeft = 213; this.speed = 58; this.throttle = 0.68;
+      this.verticalSpeed = 2.3; this.gForce = 1.04;
+      this.say('Ring 1 of 12 +940', 99);
+    } else if (name === 'cockpit') {
       this.phase = 'flying'; this.camera = 'cockpit';
       this.pose(28, 196, 4620, -0.05, -0.04, 0.14);
-      this.ringsDone.fill(true, 0, 11); this.nextRing = 11; this.score = 10480;
-      this.timeLeft = 96; this.speed = 52; this.throttle = 0.55;
-      this.say('Final ring ahead — then runway 36');
-    }
-    if (shot === 'landed') {
-      this.phase = 'landed'; this.pose(2, RUNWAY.elev + 2.2, 5130, 0, 0.01, 0);
-      this.ringsDone.fill(true); this.nextRing = 12; this.score = 14960;
-      this.timeLeft = 74; this.speed = 17; this.throttle = 0.12;
-      this.endTitle = 'HOME BEFORE DARK';
-      this.endReason = 'GREASED IT — twelve rings and a sunset landing.';
+      this.ringsDone.fill(true, 0, 11); this.nextRing = 11;
+      this.score = 10480; this.timeLeft = 96; this.speed = 52; this.throttle = 0.55;
+      this.verticalSpeed = -2.1; this.gForce = 1.01;
+      this.say('Final ring ahead — then runway 36', 99);
+    } else if (name === 'title') {
+      this.pose(150, 305, -330, -0.10, -0.01, -0.14);
+      this.speed = 56; this.throttle = 0.62;
+    } else if (name === 'landed') {
+      this.phase = 'landed'; this.camera = 'chase';
+      this.pose(2, 6.2, 5130, 0, 0, 0);
+      this.ringsDone.fill(true); this.nextRing = 12;
+      this.score = 14960; this.timeLeft = 74; this.speed = 17; this.throttle = 0.12;
       this.landingGrade = 'GREASED IT';
+      this.endTitle = 'HOME BEFORE DARK';
+      this.endReason = 'GREASED IT — twelve rings and tea at the tower.';
     }
-  }
-
-  pose(x, y, z, yaw, pitch, roll) {
-    this.pos = { x, y, z }; this.yaw = yaw; this.pitch = pitch; this.roll = roll;
-    this.prevZ = z;
+    return this;
   }
 }

@@ -1,22 +1,23 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Golden Canyon Run — a sunset ring course</title>
+<title>Golden Canyon Run — twelve rings, one sunset, one runway</title>
 <style>
-  html, body { margin: 0; height: 100%; overflow: hidden; background: #141a26; }
-  #wrap { position: fixed; inset: 0; display: grid; place-items: center; }
-  #game { width: min(100vw, 177.78vh); aspect-ratio: 1280 / 720; display: block; touch-action: none; }
-  /* Read aloud, never shown: the status line screen readers announce. */
-  #status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  html, body { margin: 0; height: 100%; background: #1c2440; overflow: hidden; }
+  body { display: grid; place-items: center; font-family: Verdana, Geneva, sans-serif; }
+  #wrap { width: min(100vw, calc(100vh * 16 / 9)); }
+  canvas { display: block; width: 100%; aspect-ratio: 16 / 9; background: #2e4a7a; }
+  #status { position: absolute; left: -9999px; }
 </style>
 </head>
 <body>
 <div id="wrap">
-<canvas id="game" width="1280" height="720" aria-label="Golden Canyon Run: fly the Kestrel SK-7 through twelve golden rings down a sunset canyon, then land on runway 36. Arrow keys or mouse steer, Shift and Ctrl work the throttle."></canvas>
+  <canvas id="game" width="1280" height="720" tabindex="0"
+    aria-label="Golden Canyon Run flight game. Arrow keys or WASD steer, Shift and Ctrl throttle, Space boost, C camera, P pause."></canvas>
 </div>
-<p id="status" role="status" aria-live="polite"></p>
-<script type="module" src="./src/main.js"></script>
+<p id="status" role="status">Golden Canyon Run loaded. Press Enter to take off.</p>
+<script type="module" src="src/main.js"></script>
 </body>
 </html>

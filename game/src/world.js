@@ -1,104 +1,88 @@
-// The valley of Golden Canyon Run: a deterministic heightfield with a
-// winding canyon floor, terraced rock walls, a sea to the west, a village,
-// pine woods and the home runway. Pure functions of (x, z) — no assets.
-import { RUNWAY, clamp, lerp, smoothstep, hash2, mulberry32 } from './config.js';
+// The canyon itself: analytic terrain (no heightmap asset), its sunset
+// colours, and the seeded scatter of pines, village houses and clouds.
+import { RUNWAY, clamp, hash2, lerp, mixRgb, mulberry32, smoothstep } from './config.js';
 
-// Centreline of the canyon floor as it winds down the valley.
-export const valleyCentre = (z) => 190 * Math.sin(z * 0.00032) + 60 * Math.sin(z * 0.0011);
+export const valleyCentre = (z) => 190 * Math.sin(0.00032 * z) + 60 * Math.sin(0.0011 * z);
 
-// Rolling detail from layered sine noise (cheap, smooth, deterministic).
-function detail(x, z) {
-  return 14 * Math.sin(x * 0.004 + z * 0.0016)
-       + 9 * Math.sin(x * 0.011 - z * 0.007)
-       + 5 * Math.sin((x + z) * 0.021)
-       + 22 * hash2(Math.floor(x / 90), Math.floor(z / 90));
-}
-
-// Terrain height in metres. Sea level is 0; the runway sits at RUNWAY.elev.
 export function terrainHeight(x, z) {
   const d = Math.abs(x - valleyCentre(z));
-  // Canyon walls rise away from the floor, terraced by a quantised term.
   const wall = smoothstep(260, 980, d);
-  let h = 26 + detail(x, z) * (0.35 + wall)
-        + wall * wall * 430 * (0.72 + 0.28 * Math.sin(z * 0.0009 + x * 0.0004));
-  h += Math.floor(Math.max(0, h - 90) / 55) * 9;          // rock terraces
-  // The west side falls away to the sea: a recognisable coastline.
-  const coast = smoothstep(-360, -760, x + 160 * Math.sin(z * 0.0008));
-  h = lerp(h, -14, coast);
-  // Gentle home plain around the start and the runway so landings are fair.
-  const home = smoothstep(900, 300, Math.abs(z - 5400)) * smoothstep(700, 180, Math.abs(x));
+  const detail = 14 * Math.sin(0.004 * x + 0.0016 * z)
+    + 9 * Math.sin(0.011 * x - 0.007 * z)
+    + 5 * Math.sin(0.021 * (x + z))
+    + 22 * hash2(Math.floor(x / 90), Math.floor(z / 90));
+  let h = 26 + detail * (0.35 + wall)
+    + wall * wall * 430 * (0.72 + 0.28 * Math.sin(0.0009 * z + 0.0004 * x));
+  h += Math.floor(Math.max(0, h - 90) / 55) * 9; // red-rock terraces
+  const coast = smoothstep(-360, -760, x + 160 * Math.sin(0.0008 * z));
+  h = lerp(h, -14, coast); // the sea, west, level 0
+  const home = smoothstep(900, 260, Math.hypot(x - RUNWAY.x, z - 5400));
   h = lerp(h, RUNWAY.elev + 6, home * 0.92);
-  const startPlain = smoothstep(200, -700, z) * smoothstep(900, 250, Math.abs(x));
-  h = lerp(h, 30, startPlain * 0.85);
-  // Carve the runway strip itself dead flat.
-  if (Math.abs(x - RUNWAY.x) < RUNWAY.halfWidth + 26 && z > RUNWAY.z0 - 160 && z < RUNWAY.z1 + 160) {
-    const t = smoothstep(RUNWAY.halfWidth + 26, RUNWAY.halfWidth, Math.abs(x - RUNWAY.x));
-    h = lerp(h, RUNWAY.elev, t);
+  const start = smoothstep(700, 200, Math.hypot(x, z + 650));
+  h = lerp(h, 30, start * 0.85);
+  if (z > RUNWAY.z0 - 160 && z < RUNWAY.z1 + 160) {
+    const strip = 1 - smoothstep(RUNWAY.halfWidth + 26, RUNWAY.halfWidth + 150, Math.abs(x - RUNWAY.x));
+    const along = smoothstep(RUNWAY.z0 - 160, RUNWAY.z0 - 20, z)
+      * (1 - smoothstep(RUNWAY.z1 + 20, RUNWAY.z1 + 160, z));
+    h = lerp(h, RUNWAY.elev, strip * along);
   }
   return h;
 }
 
-export const isWater = (x, z) => terrainHeight(x, z) < 1.2;
-
-// Colour of a terrain quad from its height, slope and a sun-facing term.
-export function terrainColour(x, z, h, slope, sunFace) {
-  let rgb;
-  if (h < 1.2) rgb = [29, 111, 142];                        // sea
-  else if (h < 9) rgb = [230, 201, 143];                   // sand
-  else if (h < 70) rgb = [93, 143, 74];                    // valley grass
-  else if (h < 150) rgb = [154, 163, 84];                  // dry scrub
-  else if (h < 300) rgb = [138, 90, 68];                   // red rock
-  else if (h < 420) rgb = [181, 122, 82];                  // high rock
-  else rgb = [244, 232, 220];                              // pale summit
-  if (slope > 0.85 && h >= 9) rgb = [122, 76, 58];         // steep cliff face
-  const jitter = 0.955 + 0.09 * hash2(Math.floor(x / 70), Math.floor(z / 70));
+const BANDS = [
+  [1.2, [29, 111, 142]], [9, [230, 201, 143]], [70, [93, 143, 74]],
+  [150, [154, 163, 84]], [300, [138, 90, 68]], [420, [181, 122, 82]],
+  [Infinity, [244, 232, 220]],
+];
+export function terrainColour(h, slope, sunFace, x, z) {
+  let base = BANDS.find(([limit]) => h < limit)[1];
+  if (slope > 0.85 && h >= 9) base = [122, 76, 58];
+  if (h < 1.2 && hash2(Math.floor(x / 70), Math.floor(z / 70)) > 0.86) base = [126, 199, 214];
+  const jitter = 0.955 + 0.09 * hash2(Math.floor(x / 70) + 40, Math.floor(z / 70) - 17);
   const light = clamp(0.62 + 0.55 * sunFace, 0.45, 1.25) * jitter;
-  return rgb.map((c) => Math.round(clamp(c * light, 0, 255)));
+  return base.map((c) => clamp(Math.round(c * light), 0, 255));
 }
+export const fogged = (colour, distance) =>
+  mixRgb(colour, [232, 176, 126], clamp((distance - 700) / 3400, 0, 0.82));
 
-// Scattered set dressing, generated once from a fixed seed: pine trees on
-// the valley floor, white village houses near the coast, clouds, and the
-// airfield buildings beside the runway.
-function scatter(count, seed, place) {
-  const rng = mulberry32(seed);
+function scatter(seed, count, place) {
+  const rand = mulberry32(seed);
   const out = [];
-  for (let i = 0; i < count; i++) {
-    const item = place(rng, i);
+  let guard = count * 40;
+  while (out.length < count && guard-- > 0) {
+    const item = place(rand);
     if (item) out.push(item);
   }
   return out;
 }
 
-export const TREES = scatter(340, 7101, (rng) => {
-  const z = -700 + rng() * 6600;
-  const x = valleyCentre(z) + (rng() - 0.5) * 1150;
+export const TREES = scatter(7101, 340, (r) => {
+  const z = -700 + r() * 6600;
+  const x = valleyCentre(z) + (r() * 2 - 1) * 575;
   const h = terrainHeight(x, z);
-  if (h < 8 || h > 190) return null;
-  if (Math.abs(x) < 90 && z > RUNWAY.z0 - 300) return null;   // keep runway clear
-  return { x, z, h, s: 9 + rng() * 13, tone: rng() };
+  if (h <= 8 || h >= 190) return null;
+  if (Math.abs(x) < 90 && z > RUNWAY.z0 - 200 && z < RUNWAY.z1 + 200) return null;
+  return { x, y: h, z, size: 9 + r() * 13, lean: (r() - 0.5) * 0.08 };
 });
 
-export const HOUSES = scatter(46, 9202, (rng) => {
-  const z = 300 + rng() * 4200;
-  const x = -430 - rng() * 260 + 120 * Math.sin(z * 0.0008);
+export const HOUSES = scatter(9202, 46, (r) => {
+  const z = 300 + r() * 4200;
+  const x = -430 - 260 * r() + 120 * Math.sin(0.0008 * z);
   const h = terrainHeight(x, z);
-  if (h < 4 || h > 90) return null;
-  return { x, z, h: h - 2.5, w: 16 + rng() * 14, d: 14 + rng() * 10, ht: 9 + rng() * 7, roof: rng() };
+  if (h <= 4 || h >= 90) return null;
+  return { x, y: h - 2.5, z, w: 16 + r() * 14, d: 14 + r() * 10, ht: 9 + r() * 7, tone: r() };
 });
 
-export const CLOUDS = scatter(42, 3311, (rng) => ({
-  x: (rng() - 0.5) * 5200, z: -900 + rng() * 7600,
-  y: 640 + rng() * 300, s: 95 + rng() * 165, tone: rng(),
+export const CLOUDS = scatter(3311, 42, (r) => ({
+  x: (r() * 2 - 1) * 2600, y: 640 + r() * 300, z: -900 + r() * 7600,
+  s: 95 + r() * 165, tone: r(),
 }));
 
-// Hangars, tower and fuel drums beside the runway (drawn as lit boxes).
 export const BUILDINGS = [
   { x: -120, z: 5250, w: 70, d: 46, ht: 20, kind: 'hangar' },
   { x: -125, z: 5380, w: 58, d: 40, ht: 17, kind: 'hangar' },
   { x: 118, z: 5320, w: 26, d: 26, ht: 44, kind: 'tower' },
   { x: 112, z: 5450, w: 44, d: 30, ht: 13, kind: 'shed' },
   { x: -105, z: 5520, w: 36, d: 26, ht: 11, kind: 'shed' },
-].map((b) => ({ ...b, h: terrainHeight(b.x, b.z) }));
-
-// A windsock and parked gliders near the threshold for the landing shot.
-export const WINDSOCK = { x: 62, z: 5120, h: terrainHeight(62, 5120) };
+].map((b) => ({ ...b, y: terrainHeight(b.x, b.z) - 1 }));
+export const WINDSOCK = { x: 62, z: 5120, y: terrainHeight(62, 5120) };

@@ -1,6 +1,6 @@
 [
-  { "name": "1-flight.jpg", "query": "?shot=flight" },
-  { "name": "2-cockpit.jpg", "query": "?shot=cockpit" },
-  { "name": "3-title.jpg", "query": "?shot=title" },
-  { "name": "4-landed.jpg", "query": "?shot=landed" }
+  { "name": "1-flight.jpg", "query": "?shot=flight", "width": 1280, "height": 720 },
+  { "name": "2-cockpit.jpg", "query": "?shot=cockpit", "width": 1280, "height": 720 },
+  { "name": "3-title.jpg", "query": "?shot=title", "width": 1280, "height": 720 },
+  { "name": "4-landed.jpg", "query": "?shot=landed", "width": 1280, "height": 720 }
 ]
